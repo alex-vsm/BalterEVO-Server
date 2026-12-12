@@ -1,0 +1,441 @@
+import os, ssl, time, json, socket, struct, base64, hashlib, secrets, threading, subprocess, re
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import ThreadingTCPServer, BaseRequestHandler
+from urllib.parse import parse_qs, urlparse
+
+import evo_waker as uw
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+WEB  = os.path.join(ROOT, "web")
+SECRETS = os.path.join(ROOT, "secrets")
+LOGS    = os.path.join(ROOT, "logs")
+os.makedirs(SECRETS, exist_ok=True)
+os.makedirs(LOGS, exist_ok=True)
+
+HOST        = uw.HOST
+PORT        = uw.PORT
+USER        = uw.USER
+PIN         = uw.PIN
+MODE        = os.environ.get("EVO_MODE", "ondemand").lower()
+BIND        = os.environ.get("EVO_BIND", "0.0.0.0")
+HTTPS_PORT  = int(os.environ.get("EVO_HTTPS_PORT", "8443"))
+RTSP_PORT   = int(os.environ.get("EVO_RTSP_PORT", "8554"))
+DOOR_FIELD  = int(os.environ.get("EVO_DOOR_FIELD", "1"))
+SESSION_SEC = int(os.environ.get("EVO_SESSION_SEC", "18"))
+GRACE       = int(os.environ.get("EVO_GRACE", "8"))
+CERT        = os.environ.get("EVO_CERT", os.path.join(SECRETS, "cert.pem"))
+KEY         = os.environ.get("EVO_KEY",  os.path.join(SECRETS, "key.pem"))
+TOKEN_FILE  = os.path.join(SECRETS, "evo_token.txt")
+LOGFILE     = os.path.join(LOGS, "evo_server.log")
+
+
+def log(msg):
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
+    print(line, flush=True)
+    try:
+        with open(LOGFILE, "a", encoding="utf-8") as f: f.write(line + "\n")
+    except Exception: pass
+
+
+def load_token():
+    t = os.environ.get("EVO_TOKEN", "").strip()
+    if t: return t
+    if os.path.exists(TOKEN_FILE):
+        t = open(TOKEN_FILE).read().strip()
+        if t: return t
+    t = secrets.token_urlsafe(24)
+    open(TOKEN_FILE, "w").write(t + "\n")
+    log("API-Token erzeugt -> " + TOKEN_FILE)
+    return t
+
+TOKEN = load_token()
+
+_ICP = os.path.join(WEB, "intercom.html")
+INTERCOM_HTML = open(_ICP, encoding="utf-8").read() if os.path.exists(_ICP) else \
+    "<!doctype html><title>EVO</title><p>intercom.html fehlt."
+
+
+def ensure_cert():
+    if os.path.exists(CERT) and os.path.exists(KEY): return True
+    log("Erzeuge self-signed TLS-Zertifikat via openssl")
+    try:
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                        "-keyout", KEY, "-out", CERT, "-days", "3650", "-subj", "/CN=balter-evo"],
+                       check=True, capture_output=True)
+        return True
+    except Exception as e:
+        log("openssl fehlgeschlagen (%s); cert.pem/key.pem bereitstellen oder EVO_CERT/EVO_KEY setzen" % e)
+        return False
+
+
+def _login():
+    c = socket.create_connection((HOST, PORT), timeout=6)
+    c.sendall(uw.CONSULT)
+    r = uw.recv_frame(c)
+    m = re.search(rb'LTE[A-Za-z0-9+/]+=*', r or b'')
+    if not m: raise IOError("kein Token in Consult-Antwort")
+    h = uw.md5h(m.group().decode() + ":" + uw.sofia(PIN))
+    lg = bytearray(uw.LOGIN_TPL); lg[52:84] = h.encode()
+    c.sendall(bytes(lg))
+    lr = uw.recv_frame(c)
+    if not lr or lr[52:84] != h.encode(): raise IOError("Login abgelehnt (falsche PIN?)")
+    return c, uw.extract_sid(lr)
+
+
+def _frame(cmd, body):
+    content = cmd + body
+    return b"\xee\xee\xff\xff" + struct.pack("<I", 8 + len(content)) + content
+
+
+def build_door(field=DOOR_FIELD):
+    h = uw.sofia(PIN).encode()
+    payload = b"\x00\x00" + struct.pack("<H", field) + h + b"\x00" * 24
+    body = (b"\x00\x00\x00\x00" + secrets.token_bytes(2) + b"\x00\x00\x00\x00"
+            + struct.pack("<I", 0x07fe) + struct.pack("<I", len(payload)) + payload)
+    return _frame(b"\x01\x0a", body)
+
+
+def build_talk_start(sid):
+    return _frame(b"\x01\x04", b"\x00\x00" + b"\x00" * 8 + b"\x03\x00" + sid + b"\x00" * 20)
+
+
+AUDIO_HDR = b"\x00\x00" + b"\x00" * 8 + b"\x02\xf4\x01\x01" + b"\x18\x00\x01\x00" + b"\x00\x00\x00\x00"
+def build_audio(pcma):
+    return _frame(b"\x02\x0e", AUDIO_HDR + pcma)
+
+
+def open_door(field=DOOR_FIELD):
+    c, _ = _login()
+    try:
+        c.sendall(build_door(field))
+        c.settimeout(3)
+        try: ack = uw.recv_frame(c)
+        except Exception: ack = None
+        log("Tuer Feld=%d -> %s" % (field, "quittiert" if ack else "keine Antwort"))
+        return ack is not None
+    finally:
+        try: c.close()
+        except Exception: pass
+
+
+class Wake:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.rtsp_clients = 0
+        self.talk_sessions = 0
+        self.wake_until = 0.0
+        self.last_demand = 0.0
+        self.woke = False
+        self.sessions = 0
+
+    def demanded(self):
+        if MODE == "always": return True
+        with self.lock:
+            if self.rtsp_clients > 0 or self.talk_sessions > 0:
+                self.last_demand = time.time(); return True
+            if time.time() < self.wake_until: return True
+            return (time.time() - self.last_demand) < GRACE
+
+    def wake_for(self, seconds):
+        with self.lock: self.wake_until = max(self.wake_until, time.time() + seconds)
+
+    def client_inc(self):
+        with self.lock: self.rtsp_clients += 1; self.last_demand = time.time()
+    def client_dec(self):
+        with self.lock: self.rtsp_clients = max(0, self.rtsp_clients - 1); self.last_demand = time.time()
+    def talk_inc(self):
+        with self.lock: self.talk_sessions += 1; self.last_demand = time.time()
+    def talk_dec(self):
+        with self.lock: self.talk_sessions = max(0, self.talk_sessions - 1); self.last_demand = time.time()
+
+    def loop(self):
+        log("Wake-Manager laeuft (mode=%s, session=%ds)" % (MODE, SESSION_SEC))
+        backoff = 3
+        while True:
+            try:
+                if self.demanded():
+                    uw.STATE["woke"] = False
+                    uw.one_session(time.time() + SESSION_SEC)
+                    self.sessions += 1; backoff = 3
+                    if not self.woke:
+                        log("Sensor geweckt (%s)" % MODE); self.woke = True
+                else:
+                    if self.woke:
+                        log("Leerlauf -> Sensor freigegeben (App frei)"); self.woke = False
+                    time.sleep(1)
+            except Exception as ex:
+                self.woke = False
+                log("Wake-Fehler: %s (neuer Versuch in %ds)" % (ex, backoff))
+                time.sleep(backoff); backoff = min(backoff * 2, 30)
+
+WAKE = Wake()
+
+
+class RTSPHandler(BaseRequestHandler):
+    def handle(self):
+        WAKE.client_inc(); WAKE.wake_for(5)
+        cam = None
+        try:
+            cam = socket.create_connection((HOST, 554), timeout=6)
+            a = threading.Thread(target=self._pump, args=(self.request, cam), daemon=True)
+            b = threading.Thread(target=self._pump, args=(cam, self.request), daemon=True)
+            a.start(); b.start(); a.join(); b.join()
+        except Exception:
+            pass
+        finally:
+            try:
+                if cam: cam.close()
+            except Exception: pass
+            WAKE.client_dec()
+
+    @staticmethod
+    def _pump(src, dst):
+        try:
+            while True:
+                d = src.recv(65535)
+                if not d: break
+                dst.sendall(d)
+        except Exception:
+            pass
+        finally:
+            for s in (src, dst):
+                try: s.shutdown(socket.SHUT_RDWR)
+                except Exception: pass
+
+class RTSPServer(ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class TalkSession:
+    def __init__(self):
+        self.ctrl = self.media = self.talk = self.sid = None
+        self.alive = False
+
+    def start(self):
+        s = uw.open_session()
+        self.ctrl, self.media, self.sid = s["c1"], s["c2"], s["sid"]
+        self.talk = socket.create_connection((HOST, PORT), timeout=6)
+        self.talk.sendall(build_talk_start(self.sid))
+        self.talk.settimeout(0.05); self.media.settimeout(0.05); self.ctrl.settimeout(0.05)
+        self.alive = True
+        WAKE.talk_inc()
+
+    def send_audio(self, pcma):
+        if not self.alive: return
+        try:
+            for i in range(0, len(pcma) - 319, 320):
+                self.talk.sendall(build_audio(pcma[i:i + 320]))
+        except Exception:
+            self.alive = False
+
+    def read_downlink(self):
+        out = bytearray()
+        for sock in (self.media, self.ctrl):
+            try:
+                f = uw.recv_frame(sock)
+                while f:
+                    if f[8:10] == b"\x02\x0e" and len(f) > 32:
+                        out += f[32:]
+                    f = uw.recv_frame(sock)
+            except Exception:
+                pass
+        try:
+            while self.talk.recv(65535): pass
+        except Exception: pass
+        return bytes(out)
+
+    def keepalive(self):
+        for s in (self.ctrl, self.media):
+            try: s.sendall(uw.KEEPALIVE)
+            except Exception: pass
+
+    def stop(self):
+        self.alive = False
+        for s in (self.talk, self.media, self.ctrl):
+            try: s.close()
+            except Exception: pass
+        WAKE.talk_dec()
+
+
+WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+def ws_accept(key):
+    return base64.b64encode(hashlib.sha1((key + WS_MAGIC).encode()).digest()).decode()
+
+def _recvn(sock, n):
+    buf = b""
+    while len(buf) < n:
+        try: c = sock.recv(n - len(buf))
+        except Exception: return None
+        if not c: return None
+        buf += c
+    return buf
+
+def ws_recv(sock):
+    hdr = _recvn(sock, 2)
+    if not hdr: return None, None
+    masked, ln = hdr[1] & 0x80, hdr[1] & 0x7f
+    if ln == 126: ln = struct.unpack(">H", _recvn(sock, 2))[0]
+    elif ln == 127: ln = struct.unpack(">Q", _recvn(sock, 8))[0]
+    mask = _recvn(sock, 4) if masked else b"\x00\x00\x00\x00"
+    data = _recvn(sock, ln) if ln else b""
+    if data is None: return None, None
+    if masked:
+        data = bytes(data[i] ^ mask[i % 4] for i in range(len(data)))
+    return hdr[0] & 0x0f, data
+
+def ws_send(sock, data, opcode=0x2):
+    hdr = bytearray([0x80 | opcode])
+    n = len(data)
+    if n < 126: hdr.append(n)
+    elif n < 65536: hdr.append(126); hdr += struct.pack(">H", n)
+    else: hdr.append(127); hdr += struct.pack(">Q", n)
+    try: sock.sendall(bytes(hdr) + data)
+    except Exception: pass
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "EvoServer/1.0"
+    protocol_version = "HTTP/1.1"
+
+    def _tok_ok(self):
+        q = parse_qs(urlparse(self.path).query)
+        tok = (q.get("token", [None])[0]
+               or self.headers.get("X-Auth-Token")
+               or (self.headers.get("Authorization", "").replace("Bearer ", "") or None))
+        return tok == TOKEN
+
+    def _json(self, code, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers(); self.wfile.write(b)
+
+    def _text(self, code, body, ctype="text/html; charset=utf-8"):
+        b = body.encode() if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers(); self.wfile.write(b)
+
+    def log_message(self, *a): pass
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path in ("/", "/intercom", "/index.html"):
+            if not self._tok_ok(): return self._text(401, "401 - Token noetig (?token=...)")
+            return self._text(200, INTERCOM_HTML)
+        if path == "/api/status":
+            if not self._tok_ok(): return self._json(401, {"error": "unauthorized"})
+            with WAKE.lock:
+                return self._json(200, {"mode": MODE, "woke": WAKE.woke,
+                                        "rtsp_clients": WAKE.rtsp_clients,
+                                        "talk_sessions": WAKE.talk_sessions,
+                                        "sessions": WAKE.sessions})
+        if path == "/ws/talk":
+            return self._ws_talk()
+        return self._text(404, "404")
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        if not self._tok_ok(): return self._json(401, {"error": "unauthorized"})
+        if path == "/api/door/open":
+            field = DOOR_FIELD
+            try:
+                ln = int(self.headers.get("Content-Length", 0))
+                if ln:
+                    body = json.loads(self.rfile.read(ln) or b"{}")
+                    if "field" in body: field = int(body["field"])
+                    elif body.get("door") == 1: field = 0
+                    elif body.get("door") == 2: field = 1
+            except Exception: pass
+            ok = open_door(field)
+            return self._json(200 if ok else 502, {"ok": ok, "field": field})
+        if path == "/api/wake":
+            secs = 60
+            try:
+                ln = int(self.headers.get("Content-Length", 0))
+                if ln: secs = int(json.loads(self.rfile.read(ln)).get("seconds", 60))
+            except Exception: pass
+            WAKE.wake_for(secs)
+            return self._json(200, {"ok": True, "wake_seconds": secs})
+        return self._json(404, {"error": "not found"})
+
+    def _ws_talk(self):
+        if not self._tok_ok(): return self._text(401, "401")
+        key = self.headers.get("Sec-WebSocket-Key")
+        if not key or self.headers.get("Upgrade", "").lower() != "websocket":
+            return self._text(400, "400 - WebSocket erwartet")
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", ws_accept(key))
+        self.end_headers()
+        sock = self.connection
+        ts = TalkSession()
+        try:
+            ts.start(); log("Talk-Session gestartet")
+        except Exception as e:
+            log("Talk-Start fehlgeschlagen: %s" % e)
+            ws_send(sock, b"", 0x8); return
+        stop = threading.Event()
+        def downlink():
+            last_ka = 0
+            while not stop.is_set() and ts.alive:
+                a = ts.read_downlink()
+                if a: ws_send(sock, a, 0x2)
+                now = time.time()
+                if now - last_ka >= 5: last_ka = now; ts.keepalive()
+                time.sleep(0.02)
+        threading.Thread(target=downlink, daemon=True).start()
+        try:
+            while True:
+                op, data = ws_recv(sock)
+                if op is None or op == 0x8: break
+                if op == 0x2 and data: ts.send_audio(data)
+                elif op == 0x9: ws_send(sock, data, 0xA)
+        except Exception: pass
+        finally:
+            stop.set(); ts.stop(); log("Talk-Session beendet")
+
+class HTTPSServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def main():
+    if not PIN:
+        log("WARNUNG: EVO_PIN nicht gesetzt - Login/Tuer/Talk schlagen fehl. evo.env anlegen.")
+    log("Balter EVO Server  Ziel=%s:%d user=%s mode=%s" % (HOST, PORT, USER, MODE))
+    log("API-Token in " + (TOKEN_FILE if not os.environ.get("EVO_TOKEN") else "EVO_TOKEN-Env"))
+
+    threading.Thread(target=WAKE.loop, daemon=True).start()
+
+    try:
+        rtsp = RTSPServer((BIND, RTSP_PORT), RTSPHandler)
+        threading.Thread(target=rtsp.serve_forever, daemon=True).start()
+        log("RTSP-Proxy :%d  rtsp://%s:<PIN>@<host>:%d/mode=real&idc=1&ids=1" % (RTSP_PORT, USER, RTSP_PORT))
+    except Exception as e:
+        log("RTSP-Proxy fehlgeschlagen: %s" % e)
+
+    if not ensure_cert():
+        log("Kein TLS-Zertifikat -> HTTPS-API deaktiviert (RTSP + Wake laufen weiter)")
+        while True: time.sleep(3600)
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(CERT, KEY)
+    httpd = HTTPSServer((BIND, HTTPS_PORT), Handler)
+    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    log("HTTPS-API  :%d  Intercom https://<host>:%d/?token=<TOKEN>" % (HTTPS_PORT, HTTPS_PORT))
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        log("gestoppt")
+
+
+if __name__ == "__main__":
+    main()

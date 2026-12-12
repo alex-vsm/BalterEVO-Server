@@ -1,0 +1,8 @@
+# lokale Konfiguration und Secrets
+evo.env
+secrets/
+logs/
+
+# python
+__pycache__/
+*.pyc

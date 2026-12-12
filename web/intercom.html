@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="de">
+
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>EVO Türstation</title>
+	<style>
+		body {
+			font-family: system-ui, sans-serif;
+			max-width: 360px;
+			margin: 0 auto;
+			padding: 24px 16px;
+			color: #111;
+			background: #fff;
+		}
+
+		h1 {
+			font-size: 18px;
+			font-weight: 600;
+			margin: 0;
+		}
+
+		.sub {
+			color: #555;
+			font-size: 13px;
+			margin: 2px 0 20px;
+		}
+
+		button {
+			display: block;
+			width: 100%;
+			padding: 14px;
+			margin: 8px 0;
+			font-family: inherit;
+			font-size: 16px;
+		}
+
+		#talk.on {
+			font-weight: bold;
+		}
+
+		.meter {
+			height: 6px;
+			margin: 8px 0;
+			background: #eee;
+			border: 1px solid #ccc;
+			visibility: hidden;
+		}
+
+		.meter.on {
+			visibility: visible;
+		}
+
+		.meter>i {
+			display: block;
+			height: 100%;
+			width: 0;
+			background: #888;
+		}
+
+		.status {
+			font-size: 14px;
+			margin: 16px 0 0;
+		}
+
+		.note {
+			color: #666;
+			font-size: 12px;
+			line-height: 1.5;
+			margin: 20px 0 0;
+		}
+	</style>
+</head>
+
+<body>
+	<h1>Türstation</h1>
+	<p class="sub">EVO · Tür 2</p>
+
+	<button id="door">Türöffner (Tür 2)</button>
+	<button id="talk">Sprechen (gedrückt halten)</button>
+	<div id="meter" class="meter"><i></i></div>
+
+	<p class="status">Status: <span id="connTxt">bereit</span></p>
+
+	<p class="note">Video im Dashboard (RTSP). Hören nur während eines aktiven Türrufs. Im Leerlauf ist das Mikrofon der Station aus.</p>
+
+	<script>
+		"use strict";
+		const $ = s => document.querySelector(s);
+		const token = new URLSearchParams(location.search).get("token") || "";
+		const connTxt = $("#connTxt");
+		const meter = $("#meter"), vu = $("#meter>i");
+		function setStatus(text) { connTxt.textContent = text; }
+
+		/* ---------- Türöffner ---------- */
+		const doorBtn = $("#door");
+		doorBtn.addEventListener("click", async () => {
+			doorBtn.disabled = true;
+			try {
+				const r = await fetch("/api/door/open?token=" + encodeURIComponent(token),
+					{ method: "POST", headers: { "Content-Type": "application/json" }, body: '{"door":2}' });
+				const j = await r.json().catch(() => ({}));
+				if (r.ok && j.ok) { setStatus("Tür geöffnet"); setTimeout(() => setStatus("bereit"), 2000); }
+				else setStatus("Tür: Fehler " + r.status);
+			} catch (e) { setStatus("Tür: " + e.message); }
+			doorBtn.disabled = false;
+		});
+
+		/* ---------- G.711 A-law ---------- */
+		function alawEncode(s) {
+			s = s < -32768 ? -32768 : s > 32767 ? 32767 : s | 0;
+			let sign = s < 0 ? 0x00 : 0x80;
+			if (s < 0) s = -s - 1;
+			let exp = 7, mask = 0x4000;
+			while ((s & mask) === 0 && exp > 0) { exp--; mask >>= 1; }
+			let mant = exp === 0 ? (s >> 4) & 0x0f : (s >> (exp + 3)) & 0x0f;
+			return (sign | (exp << 4) | mant) ^ 0x55;
+		}
+		function alawDecode(a) {
+			a ^= 0x55;
+			let sign = a & 0x80, exp = (a & 0x70) >> 4, mant = a & 0x0f;
+			let v = exp === 0 ? (mant << 4) + 8 : ((mant << 4) + 0x108) << (exp - 1);
+			return sign ? v : -v;
+		}
+
+		/* ---------- Duplex Talk ---------- */
+		let ws, ac, micNode, sink, micStream, playAt = 0, talking = false, carry = 0;
+
+		async function startTalk() {
+			if (talking) return;
+			talking = true;
+			$("#talk").classList.add("on"); meter.classList.add("on");
+			setStatus("verbinde …");
+			try {
+				micStream = await navigator.mediaDevices.getUserMedia(
+					{ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+			} catch (e) { setStatus("kein Mikro-Zugriff"); return stopTalk(); }
+
+			ac = new (window.AudioContext || window.webkitAudioContext)();
+			await ac.resume();                                  // Chrome: sonst suspended -> kein Audio
+			const src = ac.createMediaStreamSource(micStream);
+			const step = ac.sampleRate / 8000;                  // Dezimation auf 8 kHz
+			micNode = ac.createScriptProcessor(1024, 1, 1);
+			sink = ac.createGain(); sink.gain.value = 0;        // still mitpullen -> kein Echo
+			let acc = [];
+			carry = 0;
+			micNode.onaudioprocess = e => {
+				if (!ws || ws.readyState !== 1) return;
+				const d = e.inputBuffer.getChannelData(0);
+				let peak = 0;
+				for (let i = carry; i < d.length; i += step) {
+					const s = d[i | 0];
+					const a = Math.abs(s); if (a > peak) peak = a;
+					acc.push(alawEncode(s * 32767));
+				}
+				carry = (carry + Math.ceil((d.length - carry) / step) * step) - d.length;  // Phase halten
+				vu.style.width = Math.min(100, peak * 180) + "%";
+				while (acc.length >= 320) ws.send(new Uint8Array(acc.splice(0, 320)));
+			};
+			src.connect(micNode); micNode.connect(sink); sink.connect(ac.destination);
+
+			const proto = location.protocol === "https:" ? "wss" : "ws";
+			ws = new WebSocket(proto + "://" + location.host + "/ws/talk?token=" + encodeURIComponent(token));
+			ws.binaryType = "arraybuffer";
+			playAt = 0;
+			ws.onopen = () => setStatus("live — sprich");
+			ws.onerror = () => setStatus("Verbindung fehlgeschlagen");
+			ws.onclose = () => { if (talking) stopTalk(); };
+			ws.onmessage = ev => {                               // Downlink-Audio abspielen
+				const a = new Uint8Array(ev.data), buf = ac.createBuffer(1, a.length, 8000), ch = buf.getChannelData(0);
+				for (let i = 0; i < a.length; i++) ch[i] = alawDecode(a[i]) / 32768;
+				const node = ac.createBufferSource(); node.buffer = buf; node.connect(ac.destination);
+				const t = Math.max(ac.currentTime + 0.03, playAt); node.start(t); playAt = t + buf.duration;
+			};
+		}
+
+		function stopTalk() {
+			talking = false;
+			$("#talk").classList.remove("on"); meter.classList.remove("on"); vu.style.width = "0";
+			setStatus("bereit");
+			try { ws && ws.close(); } catch (e) { }
+			try { micNode && (micNode.onaudioprocess = null, micNode.disconnect()); } catch (e) { }
+			try { sink && sink.disconnect(); } catch (e) { }
+			try { micStream && micStream.getTracks().forEach(t => t.stop()); } catch (e) { }
+			try { ac && ac.close(); } catch (e) { }
+			ws = micNode = sink = micStream = ac = null;
+		}
+
+		/* Push-to-talk: gedrückt halten */
+		const talkBtn = $("#talk");
+		const down = e => { e.preventDefault(); startTalk(); };
+		const up = e => { e.preventDefault(); stopTalk(); };
+		talkBtn.addEventListener("pointerdown", down);
+		window.addEventListener("pointerup", up);
+		talkBtn.addEventListener("pointercancel", up);
+	</script>
+</body>
+
+</html>
