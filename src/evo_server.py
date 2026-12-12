@@ -26,7 +26,7 @@ DOOR_FIELD  = int(os.environ.get("EVO_DOOR_FIELD", "1"))
 SESSION_SEC = int(os.environ.get("EVO_SESSION_SEC", "18"))
 GRACE       = int(os.environ.get("EVO_GRACE", "8"))
 FFMPEG      = os.environ.get("EVO_FFMPEG", "ffmpeg")
-SNAP_TTL    = int(os.environ.get("EVO_SNAP_TTL", "15"))
+SNAP_FPS    = os.environ.get("EVO_SNAP_FPS", "1")   # Frames/s des passiven Mitschnitts
 CERT        = os.environ.get("EVO_CERT", os.path.join(SECRETS, "cert.pem"))
 KEY         = os.environ.get("EVO_KEY",  os.path.join(SECRETS, "key.pem"))
 TOKEN_FILE  = os.path.join(SECRETS, "evo_token.txt")
@@ -139,35 +139,105 @@ def _grab_jpeg(timeout=20):
 
 
 _snap = {"jpg": None, "ts": 0.0}
-_snap_lock = threading.Lock()
 
 
-def _refresh_snapshot():
-    if not _snap_lock.acquire(blocking=False):
+def _split_jpegs(buf):
+    frames = []
+    start = buf.find(b"\xff\xd8")
+    while start >= 0:
+        end = buf.find(b"\xff\xd9", start + 2)
+        if end < 0:
+            break
+        frames.append(buf[start:end + 2])
+        start = buf.find(b"\xff\xd8", end + 2)
+    return frames, (buf[start:] if start >= 0 else b"")
+
+
+class Snapshotter:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.proc = None
+        self.running = False
+
+    def start(self):
+        with self.lock:
+            if self.running:
+                return
+            self.running = True
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def stop(self):
+        with self.lock:
+            self.running = False
+            p = self.proc
+            self.proc = None
+        if p:
+            try: p.terminate()
+            except Exception: pass
+
+    def _run(self):
+        src = "rtsp://%s:%s@%s:554/mode=real&idc=1&ids=1" % (USER, PIN, HOST)
+        cmd = [FFMPEG, "-nostdin", "-loglevel", "error",
+               "-rtsp_transport", "tcp", "-fflags", "nobuffer", "-flags", "low_delay",
+               "-i", src, "-an", "-vf", "fps=%s" % SNAP_FPS, "-q:v", "4",
+               "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
+        try:
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            log("Snapshotter-Start fehlgeschlagen: %s" % e)
+            with self.lock: self.running = False
+            return
+        with self.lock: self.proc = p
+        buf = b""
+        try:
+            while self.running:
+                chunk = p.stdout.read(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                frames, buf = _split_jpegs(buf)
+                if frames:
+                    _snap["jpg"] = frames[-1]
+                    _snap["ts"] = time.time()
+                if len(buf) > 2_000_000:            # Schutz gegen unbegrenztes Wachsen
+                    buf = buf[-500_000:]
+        except Exception:
+            pass
+        finally:
+            try: p.terminate()
+            except Exception: pass
+            with self.lock:
+                if self.proc is p:
+                    self.proc = None
+                self.running = False
+
+
+SNAPPER = Snapshotter()
+
+_boot_lock = threading.Lock()
+
+
+def _bootstrap_once():
+    if not _boot_lock.acquire(blocking=False):
         return
-    try:
-        img = _grab_jpeg()
-        if img:
-            _snap["jpg"] = img
-            _snap["ts"] = time.time()
-    finally:
-        _snap_lock.release()
-
-
-def get_snapshot():
-    now = time.time()
-    if _snap["jpg"] and now - _snap["ts"] < SNAP_TTL:
-        return _snap["jpg"]
-    if _snap["jpg"]:
-        threading.Thread(target=_refresh_snapshot, daemon=True).start()
-        return _snap["jpg"]
-    with _snap_lock:                               # kein Cache -> blockierend holen
-        if _snap["jpg"] is None:
+    def run():
+        try:
             img = _grab_jpeg()
             if img:
                 _snap["jpg"] = img
                 _snap["ts"] = time.time()
-    return _snap["jpg"]
+        finally:
+            _boot_lock.release()
+    threading.Thread(target=run, daemon=True).start()
+
+
+def get_snapshot():
+    img = _snap["jpg"]
+    if img:
+        return img
+    if not SNAPPER.running:
+        _bootstrap_once()
+    return None
 
 
 class Wake:
@@ -192,9 +262,15 @@ class Wake:
         with self.lock: self.wake_until = max(self.wake_until, time.time() + seconds)
 
     def client_inc(self):
-        with self.lock: self.rtsp_clients += 1; self.last_demand = time.time()
+        with self.lock:
+            self.rtsp_clients += 1; self.last_demand = time.time()
+            first = self.rtsp_clients == 1
+        if first: SNAPPER.start()          # Stream aktiv -> passiven Mitschnitt starten
     def client_dec(self):
-        with self.lock: self.rtsp_clients = max(0, self.rtsp_clients - 1); self.last_demand = time.time()
+        with self.lock:
+            self.rtsp_clients = max(0, self.rtsp_clients - 1); self.last_demand = time.time()
+            last = self.rtsp_clients == 0
+        if last: SNAPPER.stop()            # kein Stream mehr -> Mitschnitt stoppen
     def talk_inc(self):
         with self.lock: self.talk_sessions += 1; self.last_demand = time.time()
     def talk_dec(self):
@@ -483,9 +559,6 @@ def main():
             log("RTSP-Proxy  %s:%d" % (addr, RTSP_PORT))
         except Exception as e:
             log("RTSP-Proxy %s:%d fehlgeschlagen: %s" % (addr, RTSP_PORT, e))
-
-    # Snapshot-Cache einmalig vorwaermen, damit der erste HA-Abruf sofort liefert
-    threading.Thread(target=_refresh_snapshot, daemon=True).start()
 
     if not ensure_cert():
         log("Kein TLS-Zertifikat -> HTTPS-API deaktiviert (RTSP + Wake laufen weiter)")
