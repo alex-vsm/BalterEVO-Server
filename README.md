@@ -42,7 +42,9 @@ EVO_PIN=1234
 Weitere Variablen: `EVO_MODE` (`ondemand`/`always`), `EVO_BIND` (Lausch-IP,
 Default `0.0.0.0`; `127.0.0.1` = nur lokal; mehrere per Komma, z.B.
 `192.168.178.203,172.18.0.1`), `EVO_TOKEN`, `EVO_HTTPS_PORT`, `EVO_RTSP_PORT`,
-`EVO_DOOR_FIELD` (1 = Türöffner 2).
+`EVO_DOOR_FIELD` (1 = Türöffner 2), `EVO_DOOR_WAKE_SETTLE` (s; der Türöffner wirkt
+nur bei wachem Sensor. Schläft er, weckt der Server ihn kurz, löst aus und gibt
+ihn sofort wieder frei; dieser Wert ist die Wartezeit nach dem Wecken, Default 1.2).
 
 ## Starten
 
@@ -87,7 +89,7 @@ self-signed, Clients also ohne Zertifikatsprüfung (`curl -k`, `verify_ssl: fals
 | `GET /api/status` | - | Modus, Wake-Status, Zähler, letztes Klingeln |
 | `GET /api/events` | SSE | Event-Stream, sendet `ring` beim Klingeln |
 | `GET /api/snapshot.jpg` | - | JPEG-Standbild (braucht ffmpeg auf dem Server) |
-| `POST /api/door/open` | `{"door":2}` | Türöffner 2 auslösen |
+| `POST /api/door/open` | `{"door":2}` | Türöffner 2 auslösen (weckt bei Bedarf kurz) |
 | `POST /api/wake` | `{"seconds":60}` | Kamera N Sekunden wach halten |
 | `GET /ws/talk` | WebSocket | Gegensprechen (a-law) |
 
@@ -201,6 +203,11 @@ das Event aus, so belegt immer nur **eine** Session das Gerät (sonst weckt der
 Sensor nicht), und das Klingeln wird trotzdem erkannt (wie die Hersteller-App).
 Beim Klingeln sendet das Gerät ein Event (`0505`), das der Server auswertet.
 Abschalten mit `EVO_RING=0`.
+
+Ein Klingeln löst am Gerät mehrere `0505` aus (z.B. `type=7` und kurz darauf
+`type=18`). Der Server lauscht auf alle, fasst sie aber per `EVO_RING_DEDUP`
+(Default 8 s) zu **einer** Meldung zusammen — ein echtes zweites Klingeln später
+zählt wieder.
 
 **Push per Webhook.** In HA eine Automatisierung mit Trigger
 "Webhook" anlegen (ID z.B. `evo_ring`), dann am Server setzen:

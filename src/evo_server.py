@@ -22,10 +22,12 @@ BINDS       = [b.strip() for b in os.environ.get("EVO_BIND", "0.0.0.0").split(",
 HTTPS_PORT  = int(os.environ.get("EVO_HTTPS_PORT", "8443"))
 RTSP_PORT   = int(os.environ.get("EVO_RTSP_PORT", "8554"))
 DOOR_FIELD  = int(os.environ.get("EVO_DOOR_FIELD", "1"))
+DOOR_SETTLE = float(os.environ.get("EVO_DOOR_WAKE_SETTLE", "1.2"))  # s Warten nach Wecken, bevor Relais schaltet
 SESSION_SEC = int(os.environ.get("EVO_SESSION_SEC", "18"))
 GRACE       = int(os.environ.get("EVO_GRACE", "8"))
 RTSP_IDLE   = int(os.environ.get("EVO_RTSP_IDLE", "20"))  # Stream-Leerlauf -> Zwangstrennung
 RING_ENABLE = os.environ.get("EVO_RING", "1") != "0"
+RING_DEDUP  = float(os.environ.get("EVO_RING_DEDUP", "8"))
 RING_WEBHOOK = os.environ.get("EVO_RING_WEBHOOK", "").strip()
 RING_WH_CERT = os.environ.get("EVO_RING_WEBHOOK_CERT", "").strip()
 RING_WH_KEY  = os.environ.get("EVO_RING_WEBHOOK_KEY", "").strip()
@@ -115,18 +117,35 @@ def build_audio(pcma):
     return _frame(b"\x02\x0e", AUDIO_HDR + pcma)
 
 
+def _door_send(c, field, note=""):
+    c.sendall(build_door(field))
+    c.settimeout(3)
+    try: ack = uw.recv_frame(c)
+    except Exception: ack = None
+    log("Tuer Feld=%d%s -> %s" % (field, note, "quittiert" if ack else "keine Antwort"))
+    return ack is not None
+
+
 def open_door(field=DOOR_FIELD):
-    c, _ = _login()
+    if WAKE.session_active():
+        try:
+            c, _ = _login()
+        except Exception as e:
+            log("Tuer-Fehler: %s" % e); return False
+        try:
+            return _door_send(c, field)
+        finally:
+            try: c.close()
+            except Exception: pass
     try:
-        c.sendall(build_door(field))
-        c.settimeout(3)
-        try: ack = uw.recv_frame(c)
-        except Exception: ack = None
-        log("Tuer Feld=%d -> %s" % (field, "quittiert" if ack else "keine Antwort"))
-        return ack is not None
+        s = uw.open_session()
+    except Exception as e:
+        log("Tuer-Fehler (Wecken): %s" % e); return False
+    try:
+        if DOOR_SETTLE > 0: time.sleep(DOOR_SETTLE)
+        return _door_send(s["c1"], field, " (kurz geweckt)")
     finally:
-        try: c.close()
-        except Exception: pass
+        uw._close(s)
 
 
 _snap = {"jpg": None, "ts": 0.0}
@@ -328,7 +347,7 @@ class RingListener:
     def _fire(self, rid, rtype):
         now = time.time()
         with self.lock:
-            if rid and rid == self.last_id and now - self.last_ts < 3:
+            if self.last_ts and now - self.last_ts < RING_DEDUP:
                 return
             self.last_ts = now; self.last_id = rid; self.last_type = rtype; self.count += 1
             subs = list(self.subs)
