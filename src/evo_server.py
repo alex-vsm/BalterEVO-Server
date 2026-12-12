@@ -1,4 +1,4 @@
-import os, ssl, time, json, hmac, select, socket, struct, base64, hashlib, secrets, threading, subprocess, urllib.request, urllib.error
+import os, re, ssl, time, json, hmac, select, socket, struct, base64, hashlib, secrets, threading, subprocess, urllib.request, urllib.error
 from contextlib import contextmanager
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,6 +32,7 @@ RTSP_IDLE   = int(os.environ.get("EVO_RTSP_IDLE", "20"))
 TALK_MAX    = int(os.environ.get("EVO_TALK_MAX", "300"))
 RING_ENABLE = os.environ.get("EVO_RING", "1") != "0"
 RING_DEDUP  = float(os.environ.get("EVO_RING_DEDUP", "8"))
+RING_HOLD   = int(os.environ.get("EVO_RING_HOLD", "0"))
 RING_WEBHOOK = os.environ.get("EVO_RING_WEBHOOK", "").strip()
 RING_WH_CERT = os.environ.get("EVO_RING_WEBHOOK_CERT", "").strip()
 RING_WH_KEY  = os.environ.get("EVO_RING_WEBHOOK_KEY", "").strip()
@@ -55,6 +56,7 @@ WS_MAX            = 65536
 TALK_IDLE         = 15
 TLS_HANDSHAKE_SEC = 10
 WEBHOOK_DELAYS    = (0, 2, 5)
+RTSP_PLAY_RE      = re.compile(rb"(?:^|\n)PLAY [^\r\n]* RTSP/")
 
 log = uw.RotatingLog(LOGFILE)
 
@@ -315,22 +317,47 @@ class Wake:
         self.rtsp_clients = 0
         self.talk_sessions = 0
         self.wake_until = 0.0
+        self.hold_until = 0.0
         self.last_demand = 0.0
         self.woke = False
         self.sessions = 0
 
     def active(self):
-        if MODE == "always": return True
         with self.lock:
             now = time.time()
-            if self.rtsp_clients > 0 or self.talk_sessions > 0:
+            if self.talk_sessions > 0:
+                self.last_demand = now; return True
+            if now < self.hold_until: return False
+            if MODE == "always": return True
+            if self.rtsp_clients > 0:
                 self.last_demand = now; return True
             if now < self.wake_until: return True
             return (now - self.last_demand) < GRACE
 
+    def reason(self):
+        with self.lock:
+            now = time.time()
+            parts = []
+            if self.talk_sessions: parts.append("talk=%d" % self.talk_sessions)
+            if now < self.hold_until: return ", ".join(parts) or "klingel-vorrang"
+            if MODE == "always": parts.append("always")
+            if self.rtsp_clients: parts.append("rtsp=%d" % self.rtsp_clients)
+            if not parts and now < self.wake_until: parts.append("wake %ds" % (self.wake_until - now))
+            return ", ".join(parts) or "nachlauf"
+
     def wake_for(self, seconds):
         with self.lock: self.wake_until = max(self.wake_until, time.time() + seconds)
         self.kick.set()
+
+    def hold(self, seconds):
+        with self.lock:
+            self.hold_until = max(self.hold_until, time.time() + seconds)
+            self.wake_until = 0.0
+            self.last_demand = 0.0
+        self.kick.set()
+
+    def hold_left(self):
+        with self.lock: return max(0.0, self.hold_until - time.time())
 
     def client_inc(self):
         with self.lock:
@@ -340,7 +367,9 @@ class Wake:
         if first: SNAPPER.start()
     def client_dec(self):
         with self.lock:
-            self.rtsp_clients = max(0, self.rtsp_clients - 1); self.last_demand = time.time()
+            now = time.time()
+            self.rtsp_clients = max(0, self.rtsp_clients - 1)
+            if now >= self.hold_until: self.last_demand = now
             last = self.rtsp_clients == 0
         if last: SNAPPER.stop()
     def talk_inc(self):
@@ -361,7 +390,7 @@ class Wake:
                         RING.yield_device()
                         s = uw.open_session()
                         if not self.woke:
-                            log("Sensor geweckt (%s)" % MODE); self.woke = True
+                            log("Sensor geweckt (%s: %s)" % (MODE, self.reason())); self.woke = True
                         uw.run_session(s, time.time() + SESSION_SEC,
                                        on_event=RING.feed_frame, keep_going=self.active)
                     finally:
@@ -437,7 +466,12 @@ class RingListener:
                 return
             self.last_ts = now; self.last_id = rid; self.last_type = rtype; self.count += 1
             subs = list(self.subs)
+        cut = None
+        if RING_HOLD > 0 and (not WAKE.idle.is_set() or RTSP_CONNS.playing() > 0):
+            cut = RTSP_CONNS.hold_and_cut(RING_HOLD, "Klingel-Vorrang")
         log("Klingel-Event (%s type=%d)" % (rid or "?", rtype))
+        if cut is not None:
+            log("Klingel-Vorrang: Geraet fuer %ds freigegeben, %d RTSP-Verbindung(en) getrennt" % (RING_HOLD, cut))
         payload = json.dumps({"event": "ring", "id": rid, "type": rtype, "ts": int(now)})
         for q, ev in subs:
             q.append(payload); ev.set()
@@ -574,41 +608,139 @@ class RingListener:
 RING = RingListener()
 
 
+class RTSPConn:
+    def __init__(self, cli, peer):
+        self.cli = cli
+        self.cam = None
+        self.peer = peer
+        self.since = time.time()
+        self.lock = threading.Lock()
+        self.playing = False
+        self.closed = False
+        self.note = ""
+        self.head = b""
+
+    def sniff(self, data):
+        self.head = (self.head + data)[-4096:]
+        if not RTSP_PLAY_RE.search(self.head):
+            return False
+        self.play()
+        return True
+
+    def play(self):
+        with self.lock:
+            if self.playing or self.closed:
+                return
+            refused = WAKE.hold_left() > 0
+            if not refused:
+                self.playing = True
+                WAKE.client_inc(); WAKE.wake_for(5)
+        if refused:
+            self.kill("Klingel-Vorrang")
+        else:
+            log("RTSP-Client %s: PLAY, weckt Sensor" % self.peer)
+
+    def kill(self, note):
+        if not self.note:
+            self.note = note
+        _hard_close(self.cam)
+        _hard_close(self.cli)
+
+    def finish(self):
+        with self.lock:
+            self.closed = True
+            played = self.playing
+        if played:
+            WAKE.client_dec()
+        return played
+
+    def info(self, now):
+        return {"peer": self.peer, "seconds": int(now - self.since), "playing": self.playing}
+
+
+class RTSPConns:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.conns = set()
+
+    def add(self, conn):
+        with self.lock:
+            left = WAKE.hold_left()
+            if left > 0:
+                return left
+            self.conns.add(conn)
+            return 0
+
+    def remove(self, conn):
+        with self.lock:
+            self.conns.discard(conn)
+
+    def hold_and_cut(self, seconds, note):
+        with self.lock:
+            WAKE.hold(seconds)
+            conns = list(self.conns)
+        for c in conns:
+            c.kill(note)
+        return len(conns)
+
+    def playing(self):
+        with self.lock:
+            return sum(1 for c in self.conns if c.playing)
+
+    def info(self):
+        with self.lock:
+            conns = sorted(self.conns, key=lambda c: c.since)
+        now = time.time()
+        return [c.info(now) for c in conns]
+
+
+RTSP_CONNS = RTSPConns()
+
+
 class RTSPHandler(BaseRequestHandler):
     def handle(self):
-        WAKE.client_inc(); WAKE.wake_for(5)
         try: peer = self.client_address[0]
         except Exception: peer = "?"
-        t0 = time.time()
-        log("RTSP-Client verbunden: %s (weckt Sensor)" % peer)
         cli = self.request
-        cam = None
+        conn = RTSPConn(cli, peer)
+        left = RTSP_CONNS.add(conn)
+        if left:
+            log("RTSP-Client abgewiesen: %s (Klingel-Vorrang, noch %.0fs)" % (peer, left))
+            _hard_close(cli)
+            return
+        t0 = time.time()
+        log("RTSP-Client verbunden: %s" % peer)
         done = threading.Event()
         flow = [time.time()]
-        note = ""
         try:
-            cam = socket.create_connection((HOST, 554), timeout=6)
+            conn.cam = socket.create_connection((HOST, 554), timeout=6)
+            cam = conn.cam
             cam.settimeout(RTSP_IDLE if RTSP_IDLE > 0 else None)
-            threading.Thread(target=self._pump, args=(cli, cam, done, None), daemon=True).start()
-            threading.Thread(target=self._pump, args=(cam, cli, done, flow), daemon=True).start()
+            threading.Thread(target=self._pump, args=(cli, cam, done, None, conn.sniff), daemon=True).start()
+            threading.Thread(target=self._pump, args=(cam, cli, done, flow, None), daemon=True).start()
             while not done.wait(1):
                 if RTSP_IDLE > 0 and time.time() - flow[0] > RTSP_IDLE:
-                    note = ", kein Datenfluss"
+                    conn.kill("kein Datenfluss")
                     break
         except Exception:
             pass
         finally:
-            _hard_close(cam)
+            _hard_close(conn.cam)
             _hard_close(cli)
-            WAKE.client_dec()
-            log("RTSP-Client getrennt: %s (%.0fs%s)" % (peer, time.time() - t0, note))
+            RTSP_CONNS.remove(conn)
+            played = conn.finish()
+            notes = [n for n in (conn.note, "" if played else "ohne PLAY") if n]
+            log("RTSP-Client getrennt: %s (%.0fs%s)" % (peer, time.time() - t0,
+                                                         "".join(", " + n for n in notes)))
 
     @staticmethod
-    def _pump(src, dst, done, flow):
+    def _pump(src, dst, done, flow, sniff):
         try:
             while True:
                 d = src.recv(65536)
                 if not d: break
+                if sniff is not None and sniff(d):
+                    sniff = None
                 dst.sendall(d)
                 if flow is not None:
                     flow[0] = time.time()
@@ -841,6 +973,9 @@ class Handler(BaseHTTPRequestHandler):
                       "rtsp_clients": WAKE.rtsp_clients,
                       "talk_sessions": WAKE.talk_sessions,
                       "sessions": WAKE.sessions}
+            st["wake_reason"] = WAKE.reason() if st["woke"] else None
+            st["ring_hold"] = int(round(WAKE.hold_left()))
+            st["rtsp"] = RTSP_CONNS.info()
             img, ts = SNAPPER.latest
             st["snapshot_age"] = int(max(0, time.time() - ts)) if img else None
             st.update(RING.status())

@@ -63,6 +63,7 @@ hinter einem Wert (`EVO_GRACE=8   # Nachlauf`) sind erlaubt.
 | `EVO_TALK_MAX` | `300` | Maximaldauer einer Gegensprech-Session in s; `0` = unbegrenzt |
 | `EVO_RING` | `1` | Klingel-Erkennung; `0` = aus |
 | `EVO_RING_DEDUP` | `8` | Fenster in s, in dem Folge-Events zu einer Meldung zusammengefasst werden |
+| `EVO_RING_HOLD` | `0` | Klingel-Vorrang: Sperrzeit in s nach einem Klingeln während einer aktiven Session; `0` = aus |
 | `EVO_RING_WEBHOOK` | | URL, die bei jedem Klingeln ein POST bekommt |
 | `EVO_FFMPEG` | `ffmpeg` | Pfad zu ffmpeg für das Standbild |
 | `EVO_SNAP_FPS` | `1` | Bilder pro Sekunde des Standbild-Mitschnitts |
@@ -116,7 +117,7 @@ self-signed, Clients also ohne Zertifikatsprüfung (`curl -k`, `verify_ssl: fals
 | Methode / Pfad | Body | Funktion |
 |---|---|---|
 | `GET /` | | Intercom-Seite (Tür und Push-to-Talk) |
-| `GET /api/status` | | Modus, Wake-Status, Zähler, letztes Klingeln, Alter des Standbilds |
+| `GET /api/status` | | Modus, Wake-Status mit Grund, RTSP-Verbindungen, Klingel-Vorrang, letztes Klingeln, Alter des Standbilds |
 | `GET /api/events` | SSE | Event-Stream, sendet `ring` beim Klingeln |
 | `GET /api/snapshot.jpg` | | JPEG-Standbild (braucht ffmpeg auf dem Server) |
 | `POST /api/door/open` | `{"door":2}` | Türöffner 2 auslösen (weckt bei Bedarf kurz) |
@@ -133,6 +134,28 @@ RTSP für Player und Home Assistant.
 ```
 rtsp://admin:<PIN>@<server-ip>:8554/mode=real&idc=1&ids=1
 ```
+
+Der Proxy weckt den Sensor erst, wenn der Client `PLAY` sendet. Ein bloßer
+Verbindungsaufbau, `OPTIONS` oder `DESCRIBE` (Prüfungen, abgebrochene Versuche)
+wecken nicht.
+
+`/api/status` zeigt, wer das Gerät gerade wach hält:
+
+```json
+{
+  "woke": true,
+  "wake_reason": "rtsp=1",
+  "rtsp_clients": 1,
+  "rtsp": [{"peer": "172.18.0.2", "seconds": 42, "playing": true}],
+  "ring_hold": 0
+}
+```
+
+`wake_reason` nennt den Grund (`rtsp=N`, `talk=N`, `wake Ns` über `/api/wake`,
+`nachlauf` für `EVO_GRACE`, `always`). `rtsp` listet alle offenen Verbindungen
+mit IP und Dauer, `playing` ist `true` ab `PLAY`. `rtsp_clients` zählt nur
+Verbindungen mit `PLAY`. Dieselben Angaben stehen im Log, z.B.
+`Sensor geweckt (ondemand: rtsp=1)` und `RTSP-Client getrennt: 172.18.0.2 (3s, ohne PLAY)`.
 
 Beispiele:
 
@@ -194,9 +217,19 @@ der Stream nur beim aktiven Ansehen läuft:
 * Im Dashboard eine **Bild-Entität**-Karte (Picture Entity/Glance) mit
   `camera_view: auto` nutzen (Default), **nicht** `live`. So zeigt die Karte das
   Standbild (`/api/snapshot.jpg`, weckt nicht) und streamt erst beim Anklicken.
+* In den Einstellungen der Kamera-Entität **"Stream vorladen" ausschalten**. Sonst
+  hält HA die RTSP-Verbindung dauerhaft offen.
+* **WebRTC über go2rtc** nutzen (ab HA 2024.11 enthalten, über `default_config:`
+  oder die go2rtc-Integration). go2rtc trennt die Quelle, sobald niemand mehr
+  zuschaut. Beim HLS-Fallback hält HA die Verbindung nach dem Schließen noch 30 s
+  offen, verbindet sie bei einem Abbruch nach 10, 20, 30 s neu und hält das Gerät
+  so länger wach.
 * Prüfen, dass im Leerlauf nichts streamt:
   `curl -sk "https://<server-ip>:8443/api/status?token=<TOKEN>"` liefert
-  `rtsp_clients: 0`, wenn niemand zusieht.
+  `rtsp_clients: 0` und `rtsp: []`, wenn niemand zusieht. Steht dort eine
+  Verbindung, zeigt `peer`, wer sie hält.
+* `EVO_GRACE` klein halten (z.B. `2`), dann gibt der Server das Gerät nach dem
+  letzten Client schneller frei.
 
 Zusätzlich trennt der Server eine RTSP-Verbindung zwangsweise, wenn
 `EVO_RTSP_IDLE` Sekunden lang keine Daten beim Client ankommen. Das gilt für eine
@@ -263,6 +296,21 @@ Ein Klingeln löst am Gerät mehrere `0505` aus (z.B. `type=7` und kurz darauf
 `type=18`). Der Server lauscht auf alle, fasst sie aber per `EVO_RING_DEDUP`
 (Default 8 s) zu **einer** Meldung zusammen. Ein echtes zweites Klingeln später
 zählt wieder.
+
+**Klingel-Vorrang.** Ist beim Klingeln gerade eine Wake-Session oder ein Stream
+aktiv, ist das Gerät belegt und der Ruf kommt im Haus nicht an. Mit
+`EVO_RING_HOLD=<Sekunden>` (z.B. `60`) gibt der Server das Gerät dann sofort frei:
+er schließt die Wake-Session, trennt alle RTSP-Verbindungen und weckt für die
+angegebene Zeit nicht mehr. Neue RTSP-Verbindungen werden in dieser Zeit
+abgewiesen, ein `/api/wake` greift erst nach Ablauf. Gegensprechen und
+Türöffner bleiben möglich, weil sie bewusst ausgelöst werden. Klingel-Erkennung,
+Event-Stream und Webhook laufen weiter, das Standbild liefert das zuletzt
+gesehene Bild. Nach Ablauf weckt erst ein neuer Client das Gerät wieder.
+`/api/status` zeigt die Restzeit in `ring_hold`. Klingelt es ohne aktive Session,
+ändert sich nichts.
+
+Ob die Station den Ruf nach der Freigabe noch ins Haus durchstellt, hängt von der
+Firmware ab und sollte einmal getestet werden.
 
 **Push per Webhook.** In HA eine Automatisierung mit Trigger
 "Webhook" anlegen (ID z.B. `evo_ring`), dann am Server setzen:
