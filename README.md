@@ -128,6 +128,11 @@ SSL prüfen:        aus
 > Endpunkt `503` (statt eigenständig zu wecken). So bleibt der Klingelruf frei und
 > der Sensor schläft, bis wirklich jemand zuschaut. Braucht `ffmpeg` auf dem Server
 > (`EVO_FFMPEG`, Default `ffmpeg`; `EVO_SNAP_FPS` = Mitschnitt-Rate, Default 1).
+>
+> Frames bei ausgeschaltetem Sensor (schwarz/dunkel) sind sehr klein (~5 KB),
+> echte Live-Bilder deutlich größer. `EVO_SNAP_MIN_BYTES` (Default 8000) verwirft
+> alles darunter, sodass nie ein Sensor-aus-Bild gespeichert wird. Liefert die
+> Live-Ansicht ein echtes Bild, der Snapshot aber `503`, den Wert senken; `0` = aus.
 
 > Läuft HA im Docker-Container auf demselben Rechner wie der Server, erreicht der
 > HA-Core-Container die wg/LAN-IP des Hosts oft nicht. Dann den Server zusätzlich

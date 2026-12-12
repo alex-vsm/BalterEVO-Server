@@ -33,6 +33,7 @@ RING_WH_CA   = os.environ.get("EVO_RING_WEBHOOK_CA", "").strip()
 RING_WH_INSECURE = os.environ.get("EVO_RING_WEBHOOK_INSECURE", "0") != "0"
 FFMPEG      = os.environ.get("EVO_FFMPEG", "ffmpeg")
 SNAP_FPS    = os.environ.get("EVO_SNAP_FPS", "1")   # Frames/s des passiven Mitschnitts
+SNAP_MIN    = int(os.environ.get("EVO_SNAP_MIN_BYTES", "8000"))  # Frames kleiner = Sensor aus/dunkel -> verwerfen
 CERT        = os.environ.get("EVO_CERT", os.path.join(SECRETS, "cert.pem"))
 KEY         = os.environ.get("EVO_KEY",  os.path.join(SECRETS, "key.pem"))
 TOKEN_FILE  = os.path.join(SECRETS, "evo_token.txt")
@@ -186,8 +187,10 @@ class Snapshotter:
                     break
                 buf += chunk
                 frames, buf = _split_jpegs(buf)
-                if frames:
-                    _snap["jpg"] = frames[-1]
+                for fr in frames:
+                    if SNAP_MIN and len(fr) < SNAP_MIN:    # Sensor aus/dunkel -> nicht speichern
+                        continue
+                    _snap["jpg"] = fr
                     _snap["ts"] = time.time()
                 if len(buf) > 2_000_000:            # Schutz gegen unbegrenztes Wachsen
                     buf = buf[-500_000:]
@@ -439,6 +442,10 @@ RING = RingListener()
 class RTSPHandler(BaseRequestHandler):
     def handle(self):
         WAKE.client_inc(); WAKE.wake_for(5)
+        try: peer = self.client_address[0]
+        except Exception: peer = "?"
+        t0 = time.time()
+        log("RTSP-Client verbunden: %s (weckt Sensor)" % peer)
         cli = self.request
         cam = None
         done = threading.Event()
@@ -455,6 +462,7 @@ class RTSPHandler(BaseRequestHandler):
                 try: s.close()
                 except Exception: pass
             WAKE.client_dec()
+            log("RTSP-Client getrennt: %s (%.0fs)" % (peer, time.time() - t0))
 
     @staticmethod
     def _pump(src, dst, done):
