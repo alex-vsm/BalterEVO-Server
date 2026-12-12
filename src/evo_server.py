@@ -26,6 +26,7 @@ BINDS       = [b.strip() for b in os.environ.get("EVO_BIND", "0.0.0.0").split(",
 HTTPS_PORT  = int(os.environ.get("EVO_HTTPS_PORT", "8443"))
 RTSP_PORT   = int(os.environ.get("EVO_RTSP_PORT", "8554"))
 MEDIA_PORT  = int(os.environ.get("EVO_MEDIA_PORT", "0"))
+GONG_REPEAT = int(os.environ.get("EVO_GONG_REPEAT", "3"))
 DOOR_FIELD  = int(os.environ.get("EVO_DOOR_FIELD", "1"))
 DOOR_SETTLE = float(os.environ.get("EVO_DOOR_WAKE_SETTLE", "1.2"))
 SESSION_SEC = int(os.environ.get("EVO_SESSION_SEC", "18"))
@@ -1109,34 +1110,57 @@ class HTTPSServer(ThreadingHTTPServer):
             self.shutdown_request(conn)
 
 
-_CHIME = []
+CHIME_RATE   = 22050
+CHIME_LEAD   = 0.4
+CHIME_PERIOD = 2.2
+_CHIME = {}
+_DINGDONG = []
 
 
-def chime_wav():
-    if _CHIME:
-        return _CHIME[0]
-    rate = 22050
-    n = int(rate * 1.8)
+def _dingdong():
+    if _DINGDONG:
+        return _DINGDONG[0]
+    rate = CHIME_RATE
+    n = int(rate * 3.2)
     mix = [0.0] * n
-    for freq, start in ((659.25, 0.0), (523.25, 0.5)):
+    for freq, start in ((659.25, 0.0), (523.25, 0.6)):
         s0 = int(start * rate)
         for i in range(s0, n):
             t = (i - s0) / rate
             attack = min(1.0, t / 0.005)
-            mix[i] += attack * (math.exp(-2.5 * t) * math.sin(2 * math.pi * freq * t)
-                                + 0.35 * math.exp(-4.0 * t) * math.sin(4 * math.pi * freq * t)
-                                + 0.12 * math.exp(-6.0 * t) * math.sin(6 * math.pi * freq * t))
+            mix[i] += attack * (math.exp(-1.6 * t) * math.sin(2 * math.pi * freq * t)
+                                + 0.35 * math.exp(-3.0 * t) * math.sin(4 * math.pi * freq * t)
+                                + 0.12 * math.exp(-5.0 * t) * math.sin(6 * math.pi * freq * t))
+    _DINGDONG.append(mix)
+    return mix
+
+
+def chime_wav(repeat=None):
+    try:
+        repeat = int(GONG_REPEAT if repeat is None else repeat)
+    except (TypeError, ValueError):
+        repeat = GONG_REPEAT
+    repeat = max(1, min(repeat, 10))
+    if repeat in _CHIME:
+        return _CHIME[repeat]
+    dd = _dingdong()
+    lead, period = int(CHIME_RATE * CHIME_LEAD), int(CHIME_RATE * CHIME_PERIOD)
+    mix = [0.0] * (lead + (repeat - 1) * period + len(dd))
+    for k in range(repeat):
+        o = lead + k * period
+        for i, v in enumerate(dd):
+            mix[o + i] += v
     peak = max(abs(v) for v in mix) or 1.0
-    pcm = struct.pack("<%dh" % n, *(int(v / peak * 26000) for v in mix))
+    pcm = struct.pack("<%dh" % len(mix), *(int(v / peak * 29000) for v in mix))
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
-        w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(CHIME_RATE)
         w.writeframes(pcm)
-    _CHIME.append(buf.getvalue())
-    return _CHIME[0]
+    _CHIME[repeat] = buf.getvalue()
+    return _CHIME[repeat]
 
 
-def media_file(name):
+def media_file(name, query=None):
     if not name or "/" in name or "\\" in name or name.startswith("."):
         return None, None
     ctype = MEDIA_TYPES.get(os.path.splitext(name)[1].lower())
@@ -1150,7 +1174,7 @@ def media_file(name):
         except OSError:
             return None, None
     if name == "gong.wav":
-        return chime_wav(), ctype
+        return chime_wav((query or {}).get("n", [None])[0]), ctype
     return None, None
 
 
@@ -1165,9 +1189,17 @@ class MediaHandler(BaseHTTPRequestHandler):
     def do_HEAD(self): self._serve(False)
 
     def _serve(self, body):
-        data, ctype = media_file(urlparse(self.path).path.lstrip("/"))
+        url = urlparse(self.path)
+        data, ctype = media_file(url.path.lstrip("/"), parse_qs(url.query))
         if data is None:
             self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        etag = '"%s"' % hashlib.md5(data).hexdigest()
+        if self.headers.get("If-None-Match") == etag and not self.headers.get("Range"):
+            self.send_response(304)
+            self.send_header("ETag", etag)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -1191,7 +1223,8 @@ class MediaHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(end - start + 1))
         self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Cache-Control", "public, max-age=3600")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("ETag", etag)
         self.send_header("Access-Control-Allow-Origin", "*")
         if code == 206:
             self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))

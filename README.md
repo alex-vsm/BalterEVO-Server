@@ -57,6 +57,7 @@ hinter einem Wert (`EVO_GRACE=8   # Nachlauf`) sind erlaubt.
 | `EVO_HTTPS_PORT` | `8443` | Port der HTTPS-API |
 | `EVO_RTSP_PORT` | `8554` | Port des RTSP-Proxys |
 | `EVO_MEDIA_PORT` | `0` | Port für Klingelton per HTTP (Cast, Nest Hub); `0` = aus |
+| `EVO_GONG_REPEAT` | `3` | Anzahl Ding-Dong im eingebauten Gong (1 bis 10) |
 | `EVO_DOOR_FIELD` | `1` | Tür-Index, `1` = Türöffner 2, `0` = Türöffner 1 |
 | `EVO_DOOR_WAKE_SETTLE` | `1.2` | Wartezeit in s nach dem Wecken, bevor das Relais schaltet |
 | `EVO_GRACE` | `8` | Nachlauf in s, bis der Sensor nach dem letzten Client freigegeben wird |
@@ -345,8 +346,11 @@ HTTP ohne Token:
 http://<server-ip>:8099/gong.wav
 ```
 
-Der Gong ist eingebaut (1,8 s, WAV) und braucht keine TTS-Erzeugung, er startet
-daher schneller als eine Sprachansage. Eigene Klänge (`.mp3`, `.wav`, `.ogg`,
+Der Gong ist eingebaut (WAV) und braucht keine TTS-Erzeugung, er startet daher
+schneller als eine Sprachansage. Er spielt `EVO_GONG_REPEAT` mal Ding-Dong
+(Default 3, etwa 8 s) nach einer kurzen Stille, weil Cast den Anfang oft
+verschluckt. Pro Aufruf lässt sich die Anzahl mit `?n=1` bis `?n=10` wählen,
+z.B. `gong.wav?n=5`. Eigene Klänge (`.mp3`, `.wav`, `.ogg`,
 `.m4a`, `.aac`, `.flac`) in den Ordner `media/` legen, sie stehen dann unter
 `http://<server-ip>:8099/<datei>` bereit; eine eigene `gong.wav` ersetzt den
 eingebauten Gong. Ausgeliefert werden nur Audiodateien direkt aus `media/`.
@@ -355,13 +359,34 @@ soll (LAN oder WireGuard). In der URL immer die IP verwenden, keinen Hostnamen.
 Test: die URL im Heimnetz am Handy öffnen, spielt sie dort, spielt sie auch der
 Hub.
 
+Nach dem Abspielen bleibt die Cast-App auf dem Hub offen (blaues Cast-Logo).
+Die Automatisierung beendet sie daher selbst, sobald der Gong fertig ist:
+
 ```yaml
-      - service: media_player.play_media
+mode: restart
+actions:
+  - parallel:
+      - sequence:
+          - action: media_player.play_media
+            target: {entity_id: media_player.nest_hub}
+            data:
+              media_content_id: "http://<server-ip>:8099/gong.wav"
+              media_content_type: audio/wav
+          - wait_for_trigger:
+              - trigger: state
+                entity_id: media_player.nest_hub
+                from: playing
+            timeout: "00:00:20"
+          - action: media_player.turn_off
+            target: {entity_id: media_player.nest_hub}
+      - action: media_player.volume_set
         target: {entity_id: media_player.nest_hub}
-        data:
-          media_content_id: "http://<server-ip>:8099/gong.wav"
-          media_content_type: audio/wav
+        data: {volume_level: 0.6}
 ```
+
+`media_player.turn_off` beendet bei Cast-Geräten die laufende App, der Hub kehrt
+zur Startansicht zurück. Lief vorher Musik über Cast, wird sie dabei ebenfalls
+beendet.
 
 ```yaml
 automation:
