@@ -84,6 +84,7 @@ self-signed, Clients also ohne Zertifikatsprüfung (`curl -k`, `verify_ssl: fals
 |---|---|---|
 | `GET /` | - | Intercom-Seite (Tür + Push-to-Talk) |
 | `GET /api/status` | - | Modus, Wake-Status, Zähler |
+| `GET /api/snapshot.jpg` | - | JPEG-Standbild (braucht ffmpeg auf dem Server) |
 | `POST /api/door/open` | `{"door":2}` | Türöffner 2 auslösen |
 | `POST /api/wake` | `{"seconds":60}` | Kamera N Sekunden wach halten |
 | `GET /ws/talk` | WebSocket | Gegensprechen (a-law) |
@@ -105,15 +106,21 @@ curl -sk -X POST "https://<server-ip>:8443/api/door/open?token=$TOKEN" -d '{"doo
 
 ## Home Assistant
 
-Kamera über den RTSP-Proxy:
+Kamera über den RTSP-Proxy, die "Generische Kamera" wird in aktuellen HA-Versionen
+über die UI eingerichtet (nicht mehr per YAML):
 
-```yaml
-camera:
-  - platform: generic
-    name: Tuerstation
-    stream_source: "rtsp://admin:<PIN>@<server-ip>:8554/mode=real&idc=1&ids=1"
-    rtsp_transport: tcp
+Einstellungen → Geräte & Dienste → Integration hinzufügen → "Generische Kamera":
+
 ```
+Stream-Quell-URL:  rtsp://admin:<PIN>@<server-ip>:8554/mode=real&idc=1&ids=1
+Standbild-URL:     https://<server-ip>:8443/api/snapshot.jpg?token=<TOKEN>
+RTSP-Transport:    tcp
+SSL prüfen:        aus
+```
+
+> Die Standbild-URL ist wichtig: ohne sie scheitert die Vorschau des HA-Dialogs
+> am Keyframe-Timeout ("Zeitüberschreitung"). Der Snapshot-Endpunkt braucht
+> `ffmpeg` auf dem Server (`EVO_FFMPEG` setzt den Pfad, Default `ffmpeg`).
 
 Türöffner als Button:
 
@@ -126,14 +133,15 @@ rest_command:
     content_type: "application/json"
     verify_ssl: false
 
-button:
-  - platform: template
-    buttons:
-      tuer_oeffnen:
-        name: "Tür öffnen"
+template:
+  - button:
+      - name: "Tür öffnen"
+        unique_id: evo_tuer_oeffnen
         press:
           - service: rest_command.evo_door
 ```
+
+Die Entität heißt dann `button.tur_offnen`.
 
 Intercom als Dashboard-Karte:
 
