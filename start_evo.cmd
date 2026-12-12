@@ -1,7 +1,6 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-if exist evo.env for /f "usebackq tokens=1,* delims==" %%a in (`powershell -NoProfile -Command "(Get-Content evo.env) -notmatch '^#'"`) do set "%%a=%%b"
 echo.
 echo   Balter EVO Server
 echo     [1] On-Demand   App bleibt frei, wenn niemand zuschaut

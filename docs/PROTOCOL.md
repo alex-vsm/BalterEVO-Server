@@ -52,18 +52,18 @@ braucht die volle Control-Sequenz nach dem Login, so wie die App sie schickt:
 
 ```
 Keepalive (0100)
-Config-Abfrage (2302)   -- Session-ID bei Offset 22
-Config lesen (010a) x4  -- Subtypen fa07, a007, 0008, f807
+Config-Abfrage (2302)   Session-ID bei Offset 22
+Config lesen (010a) x4  Subtypen fa07, a007, 0008, f807
 ```
 
 Danach Realplay auf einer zweiten TCP-Verbindung:
 
 ```
-2102  -- Session-ID bei Offset 22, Kanal 1, Stream 1
+2102   Session-ID bei Offset 22, Kanal 1, Stream 1
 ```
 
 Das Gerät streamt dann `010e`-Video (und während eines Rufs `020e`-Audio)
-inline. Der Sensor bleibt ~60-90 s an, dann schaltet das Gerät ihn kurz zwangsweise ab (Duty-Cycle, geräteweit). Offene Sessions verlängern das nicht; es braucht ein frisches Cold-Wake, mit unvermeidbarer Lücke.
+inline. Der Sensor bleibt etwa 60 bis 90 s an, dann schaltet das Gerät ihn kurz zwangsweise ab (Duty-Cycle, geräteweit). Offene Sessions verlängern das nicht; es braucht ein frisches Cold-Wake, mit unvermeidbarer Lücke.
 
 ## Tür (Türöffner 2)
 
@@ -118,6 +118,3 @@ Payload (ab Body-Offset 0):
 ```
 
 Die Seq-Nummer steigt pro Event; die eingebettete Zeit entspricht der Geräte-RTC.
-
-
-

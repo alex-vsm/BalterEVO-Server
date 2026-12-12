@@ -2,6 +2,7 @@
 evo.env
 secrets/
 logs/
+cache/
 
 # python
 __pycache__/

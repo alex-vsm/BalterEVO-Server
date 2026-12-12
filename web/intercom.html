@@ -36,6 +36,13 @@
 			font-size: 16px;
 		}
 
+		#talk {
+			touch-action: none;
+			user-select: none;
+			-webkit-user-select: none;
+			-webkit-touch-callout: none;
+		}
+
 		#talk.on {
 			font-weight: bold;
 		}
@@ -125,75 +132,103 @@
 		}
 
 		/* ---------- Duplex Talk ---------- */
-		let ws, ac, micNode, sink, micStream, playAt = 0, talking = false, carry = 0;
+		const talkBtn = $("#talk");
+		let session = null;
 
-		async function startTalk() {
-			if (talking) return;
-			talking = true;
-			$("#talk").classList.add("on"); meter.classList.add("on");
-			setStatus("verbinde …");
-			try {
-				micStream = await navigator.mediaDevices.getUserMedia(
-					{ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-			} catch (e) { setStatus("kein Mikro-Zugriff"); return stopTalk(); }
-
-			ac = new (window.AudioContext || window.webkitAudioContext)();
-			await ac.resume();                                  // Chrome: sonst suspended -> kein Audio
-			const src = ac.createMediaStreamSource(micStream);
-			const step = ac.sampleRate / 8000;                  // Dezimation auf 8 kHz
-			micNode = ac.createScriptProcessor(1024, 1, 1);
-			sink = ac.createGain(); sink.gain.value = 0;        // still mitpullen -> kein Echo
-			let acc = [];
-			carry = 0;
-			micNode.onaudioprocess = e => {
-				if (!ws || ws.readyState !== 1) return;
-				const d = e.inputBuffer.getChannelData(0);
-				let peak = 0;
-				for (let i = carry; i < d.length; i += step) {
-					const s = d[i | 0];
-					const a = Math.abs(s); if (a > peak) peak = a;
-					acc.push(alawEncode(s * 32767));
-				}
-				carry = (carry + Math.ceil((d.length - carry) / step) * step) - d.length;  // Phase halten
-				vu.style.width = Math.min(100, peak * 180) + "%";
-				while (acc.length >= 320) ws.send(new Uint8Array(acc.splice(0, 320)));
-			};
-			src.connect(micNode); micNode.connect(sink); sink.connect(ac.destination);
-
-			const proto = location.protocol === "https:" ? "wss" : "ws";
-			ws = new WebSocket(proto + "://" + location.host + "/ws/talk?token=" + encodeURIComponent(token));
-			ws.binaryType = "arraybuffer";
-			playAt = 0;
-			ws.onopen = () => setStatus("live — sprich");
-			ws.onerror = () => setStatus("Verbindung fehlgeschlagen");
-			ws.onclose = () => { if (talking) stopTalk(); };
-			ws.onmessage = ev => {                               // Downlink-Audio abspielen
-				const a = new Uint8Array(ev.data), buf = ac.createBuffer(1, a.length, 8000), ch = buf.getChannelData(0);
-				for (let i = 0; i < a.length; i++) ch[i] = alawDecode(a[i]) / 32768;
-				const node = ac.createBufferSource(); node.buffer = buf; node.connect(ac.destination);
-				const t = Math.max(ac.currentTime + 0.03, playAt); node.start(t); playAt = t + buf.duration;
-			};
+		function release(s) {
+			s.active = false;
+			try { s.ws && s.ws.close(); } catch (e) { }
+			try { s.node && (s.node.onaudioprocess = null, s.node.disconnect()); } catch (e) { }
+			try { s.sink && s.sink.disconnect(); } catch (e) { }
+			try { s.stream && s.stream.getTracks().forEach(t => t.stop()); } catch (e) { }
+			try { s.ac && s.ac.close(); } catch (e) { }
+			s.ws = s.node = s.sink = s.stream = s.ac = null;
 		}
 
-		function stopTalk() {
-			talking = false;
-			$("#talk").classList.remove("on"); meter.classList.remove("on"); vu.style.width = "0";
-			setStatus("bereit");
-			try { ws && ws.close(); } catch (e) { }
-			try { micNode && (micNode.onaudioprocess = null, micNode.disconnect()); } catch (e) { }
-			try { sink && sink.disconnect(); } catch (e) { }
-			try { micStream && micStream.getTracks().forEach(t => t.stop()); } catch (e) { }
-			try { ac && ac.close(); } catch (e) { }
-			ws = micNode = sink = micStream = ac = null;
+		function stopTalk(text) {
+			const s = session;
+			if (!s) return;
+			session = null;
+			release(s);
+			talkBtn.classList.remove("on"); meter.classList.remove("on"); vu.style.width = "0";
+			setStatus(text || "bereit");
+		}
+
+		async function startTalk() {
+			if (session) return;
+			const s = { active: true, ready: false, ws: null, ac: null, node: null, sink: null, stream: null, playAt: 0 };
+			session = s;
+			talkBtn.classList.add("on"); meter.classList.add("on");
+			setStatus("verbinde …");
+			try {
+				s.stream = await navigator.mediaDevices.getUserMedia(
+					{ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+			} catch (e) {
+				if (session === s) stopTalk("kein Mikro-Zugriff"); else release(s);
+				return;
+			}
+			if (session !== s) return release(s);
+			try {
+				s.ac = new (window.AudioContext || window.webkitAudioContext)();
+				await s.ac.resume();                                // Chrome: sonst suspended -> kein Audio
+				if (session !== s) return release(s);
+				const src = s.ac.createMediaStreamSource(s.stream);
+				const step = s.ac.sampleRate / 8000;
+				s.node = s.ac.createScriptProcessor(1024, 1, 1);
+				s.sink = s.ac.createGain(); s.sink.gain.value = 0;  // still mitpullen -> kein Echo
+				const out = [];
+				let sum = 0, cnt = 0, phase = 0;
+				s.node.onaudioprocess = e => {
+					const d = e.inputBuffer.getChannelData(0);
+					let peak = 0;
+					for (let i = 0; i < d.length; i++) {
+						const v = d[i];
+						const m = v < 0 ? -v : v; if (m > peak) peak = m;
+						sum += v; cnt++; phase += 1;
+						if (phase >= step) {
+							phase -= step;
+							out.push(alawEncode(sum / cnt * 32767));
+							sum = 0; cnt = 0;
+						}
+					}
+					vu.style.width = Math.min(100, peak * 180) + "%";
+					if (!s.ready || !s.ws || s.ws.readyState !== 1) { out.length = 0; return; }
+					while (out.length >= 320) s.ws.send(new Uint8Array(out.splice(0, 320)));
+				};
+				src.connect(s.node); s.node.connect(s.sink); s.sink.connect(s.ac.destination);
+
+				const proto = location.protocol === "https:" ? "wss" : "ws";
+				const ws = new WebSocket(proto + "://" + location.host + "/ws/talk?token=" + encodeURIComponent(token));
+				s.ws = ws;
+				ws.binaryType = "arraybuffer";
+				ws.onerror = () => { if (session === s) stopTalk("Verbindung fehlgeschlagen"); };
+				ws.onclose = () => { if (session === s) stopTalk(s.ready ? "Verbindung beendet" : "Verbindung fehlgeschlagen"); };
+				ws.onmessage = ev => {
+					if (session !== s || !s.ac) return;
+					if (typeof ev.data === "string") {
+						if (ev.data === "ready") { s.ready = true; setStatus("live, sprich"); }
+						return;
+					}
+					const a = new Uint8Array(ev.data);
+					if (!a.length) return;
+					const buf = s.ac.createBuffer(1, a.length, 8000), ch = buf.getChannelData(0);
+					for (let i = 0; i < a.length; i++) ch[i] = alawDecode(a[i]) / 32768;
+					const node = s.ac.createBufferSource(); node.buffer = buf; node.connect(s.ac.destination);
+					const t = Math.max(s.ac.currentTime + 0.03, s.playAt); node.start(t); s.playAt = t + buf.duration;
+				};
+			} catch (e) {
+				if (session === s) stopTalk("Audio-Fehler"); else release(s);
+			}
 		}
 
 		/* Push-to-talk: gedrückt halten */
-		const talkBtn = $("#talk");
 		const down = e => { e.preventDefault(); startTalk(); };
 		const up = e => { e.preventDefault(); stopTalk(); };
 		talkBtn.addEventListener("pointerdown", down);
 		window.addEventListener("pointerup", up);
 		talkBtn.addEventListener("pointercancel", up);
+		document.addEventListener("visibilitychange", () => { if (document.hidden) stopTalk(); });
+		window.addEventListener("pagehide", () => stopTalk());
 	</script>
 </body>
 

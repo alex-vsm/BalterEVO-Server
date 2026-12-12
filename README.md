@@ -3,10 +3,11 @@
 Steuert eine Balter-EVO-Türsprechanlage (Qualvision/XM-Sofia-OEM, UMSP-P2P auf
 Port 5801) aus einem Python-Prozess, nur mit der Standardbibliothek:
 
-- weckt den On-Demand-Sensor, damit der RTSP-Stream ein echtes Live-Bild liefert
-- RTSP-Proxy auf `:8554`, der die Kamera nur weckt, solange jemand zuschaut
-- HTTPS-API auf `:8443` (Token-Auth) für Türöffner, Wake und Status
-- Gegensprechen über WebSocket mit mitgelieferter Intercom-Seite
+* weckt den On-Demand-Sensor, damit der RTSP-Stream ein echtes Live-Bild liefert
+* RTSP-Proxy auf `:8554`, der die Kamera nur weckt, solange jemand zuschaut
+* HTTPS-API auf `:8443` (Token-Auth) für Türöffner, Wake, Status und Standbild
+* Gegensprechen über WebSocket mit mitgelieferter Intercom-Seite
+* Klingel-Erkennung mit Event-Stream und Webhook
 
 Läuft auf Windows und Linux.
 
@@ -14,13 +15,14 @@ Getestet mit der Balter-EVO-Türstation-Firmware **V500R001B003**.
 
 ## Einschränkungen
 
-Der Sensor der Station hat einen festen Duty-Cycle (~60-90s an, dann kurz aus,
-geräteweit, nicht pro Verbindung). Daraus folgen ~75-80% Live-Bild mit kurzen
-Schwarz-Phasen von ~3-5 s. Dieselbe Grenze hat die Hersteller-App. Lückenloses
-Dauerbild geht nur über die Hardware (UART-Root, Duty-Cycle in der Firmware aus).
+Der Sensor der Station hat einen festen Duty-Cycle (etwa 60 bis 90 s an, dann
+kurz aus, geräteweit, nicht pro Verbindung). Daraus folgen etwa 75 bis 80 %
+Live-Bild mit kurzen Schwarzphasen von 3 bis 5 s. Dieselbe Grenze hat die
+Hersteller-App. Lückenloses Dauerbild geht nur über die Hardware (UART-Root,
+Duty-Cycle in der Firmware aus).
 
 Sprechen (Mikro → Station) funktioniert. Hören (Station → Browser) nur während
-eines aktiven Türrufs. 
+eines aktiven Türrufs.
 
 _Im Leerlauf ist das Mikrofon der Station aus._
 
@@ -39,12 +41,40 @@ EVO_HOST=192.168.1.10
 EVO_PIN=1234
 ```
 
-Weitere Variablen: `EVO_MODE` (`ondemand`/`always`), `EVO_BIND` (Lausch-IP,
-Default `0.0.0.0`; `127.0.0.1` = nur lokal; mehrere per Komma, z.B.
-`192.168.178.203,172.18.0.1`), `EVO_TOKEN`, `EVO_HTTPS_PORT`, `EVO_RTSP_PORT`,
-`EVO_DOOR_FIELD` (1 = Türöffner 2), `EVO_DOOR_WAKE_SETTLE` (s; der Türöffner wirkt
-nur bei wachem Sensor. Schläft er, weckt der Server ihn kurz, löst aus und gibt
-ihn sofort wieder frei; dieser Wert ist die Wartezeit nach dem Wecken, Default 1.2).
+Der Server liest `evo.env` beim Start selbst ein, auch ohne Startskript (z.B.
+als Dienst). Bereits gesetzte Umgebungsvariablen haben Vorrang. Kommentare
+hinter einem Wert (`EVO_GRACE=8   # Nachlauf`) sind erlaubt.
+
+### Konfiguration
+
+| Variable | Default | Bedeutung |
+|---|---|---|
+| `EVO_HOST` | `192.168.1.10` | IP der Türstation |
+| `EVO_PIN` | | PIN der Station |
+| `EVO_MODE` | `ondemand` | `ondemand` oder `always` |
+| `EVO_BIND` | `0.0.0.0` | Lausch-IP; `127.0.0.1` = nur lokal; mehrere per Komma, z.B. `192.168.178.203,172.18.0.1` |
+| `EVO_TOKEN` | | API-Token; leer: wird erzeugt und in `secrets/evo_token.txt` gespeichert |
+| `EVO_HTTPS_PORT` | `8443` | Port der HTTPS-API |
+| `EVO_RTSP_PORT` | `8554` | Port des RTSP-Proxys |
+| `EVO_DOOR_FIELD` | `1` | Tür-Index, `1` = Türöffner 2, `0` = Türöffner 1 |
+| `EVO_DOOR_WAKE_SETTLE` | `1.2` | Wartezeit in s nach dem Wecken, bevor das Relais schaltet |
+| `EVO_GRACE` | `8` | Nachlauf in s, bis der Sensor nach dem letzten Client freigegeben wird |
+| `EVO_RTSP_IDLE` | `20` | s ohne Datenfluss zum RTSP-Client, danach Zwangstrennung; `0` = aus |
+| `EVO_TALK_MAX` | `300` | Maximaldauer einer Gegensprech-Session in s; `0` = unbegrenzt |
+| `EVO_RING` | `1` | Klingel-Erkennung; `0` = aus |
+| `EVO_RING_DEDUP` | `8` | Fenster in s, in dem Folge-Events zu einer Meldung zusammengefasst werden |
+| `EVO_RING_WEBHOOK` | | URL, die bei jedem Klingeln ein POST bekommt |
+| `EVO_FFMPEG` | `ffmpeg` | Pfad zu ffmpeg für das Standbild |
+| `EVO_SNAP_FPS` | `1` | Bilder pro Sekunde des Standbild-Mitschnitts |
+| `EVO_SNAP_MIN_BYTES` | `8000` | kleinere Bilder (Sensor aus) werden verworfen; `0` = aus |
+| `EVO_SNAP_KEYONLY` | `0` | `1` = ffmpeg dekodiert nur Keyframes |
+| `EVO_SNAP_PERSIST` | `1` | letztes Standbild in `cache/snapshot.jpg` sichern; `0` = aus |
+| `EVO_LOG_MAX_KB` | `1024` | Logdatei ab dieser Größe rotieren; `0` = nie |
+| `EVO_LOG_KEEP` | `3` | Anzahl aufbewahrter alter Logdateien |
+| `EVO_CERT`, `EVO_KEY` | `secrets/cert.pem`, `secrets/key.pem` | eigenes TLS-Zertifikat |
+
+Der Türöffner wirkt nur bei wachem Sensor. Schläft er, weckt der Server ihn
+kurz, löst aus und gibt ihn sofort wieder frei.
 
 ## Starten
 
@@ -85,13 +115,17 @@ self-signed, Clients also ohne Zertifikatsprüfung (`curl -k`, `verify_ssl: fals
 
 | Methode / Pfad | Body | Funktion |
 |---|---|---|
-| `GET /` | - | Intercom-Seite (Tür + Push-to-Talk) |
-| `GET /api/status` | - | Modus, Wake-Status, Zähler, letztes Klingeln |
+| `GET /` | | Intercom-Seite (Tür und Push-to-Talk) |
+| `GET /api/status` | | Modus, Wake-Status, Zähler, letztes Klingeln, Alter des Standbilds |
 | `GET /api/events` | SSE | Event-Stream, sendet `ring` beim Klingeln |
-| `GET /api/snapshot.jpg` | - | JPEG-Standbild (braucht ffmpeg auf dem Server) |
+| `GET /api/snapshot.jpg` | | JPEG-Standbild (braucht ffmpeg auf dem Server) |
 | `POST /api/door/open` | `{"door":2}` | Türöffner 2 auslösen (weckt bei Bedarf kurz) |
-| `POST /api/wake` | `{"seconds":60}` | Kamera N Sekunden wach halten |
+| `POST /api/wake` | `{"seconds":60}` | Kamera N Sekunden wach halten (0 bis 3600) |
 | `GET /ws/talk` | WebSocket | Gegensprechen (a-law) |
+
+`/api/door/open` nimmt alternativ `{"field":N}` (Tür-Index wie `EVO_DOOR_FIELD`)
+und antwortet bei einem ungültigen Index mit `400`. Gleichzeitige Türbefehle
+werden nacheinander ausgeführt. Bodies über 64 KB lehnt die API mit `413` ab.
 
 RTSP für Player und Home Assistant.
 **TCP erzwingen** (VLC: `--rtsp-tcp`):
@@ -110,7 +144,7 @@ curl -sk -X POST "https://<server-ip>:8443/api/door/open?token=$TOKEN" -d '{"doo
 
 ## Home Assistant
 
-Kamera über den RTSP-Proxy, die "Generische Kamera" wird in aktuellen HA-Versionen
+Kamera über den RTSP-Proxy. Die "Generische Kamera" wird in aktuellen HA-Versionen
 über die UI eingerichtet (nicht mehr per YAML):
 
 Einstellungen → Geräte & Dienste → Integration hinzufügen → "Generische Kamera":
@@ -126,15 +160,24 @@ SSL prüfen:        aus
 > am Keyframe-Timeout ("Zeitüberschreitung"). Der Endpunkt antwortet immer sofort
 > und weckt das Gerät **nie** selbst: das Standbild wird **passiv** mitgeschnitten,
 > solange ohnehin ein RTSP-Client streamt (Gerät dann wach), und das zuletzt
-> gesehene Bild bleibt gespeichert. Gab es noch keine Stream-Session, liefert der
-> Endpunkt `503` (statt eigenständig zu wecken). So bleibt der Klingelruf frei und
-> der Sensor schläft, bis wirklich jemand zuschaut. Braucht `ffmpeg` auf dem Server
-> (`EVO_FFMPEG`, Default `ffmpeg`; `EVO_SNAP_FPS` = Mitschnitt-Rate, Default 1).
+> gesehene Bild bleibt gespeichert. So bleibt der Klingelruf frei und der Sensor
+> schläft, bis wirklich jemand zuschaut. Braucht `ffmpeg` auf dem Server.
+> Bricht ffmpeg während eines Streams ab, startet der Server es neu.
 >
-> Frames bei ausgeschaltetem Sensor (schwarz/dunkel) sind sehr klein (~5 KB),
-> echte Live-Bilder deutlich größer. `EVO_SNAP_MIN_BYTES` (Default 8000) verwirft
-> alles darunter, sodass nie ein Sensor-aus-Bild gespeichert wird. Liefert die
-> Live-Ansicht ein echtes Bild, der Snapshot aber `503`, den Wert senken; `0` = aus.
+> Das letzte Bild landet zusätzlich in `cache/snapshot.jpg` (höchstens einmal pro
+> Minute und am Stream-Ende geschrieben) und steht damit auch nach einem Neustart
+> bereit. Nur wenn es noch nie ein Bild gab, liefert der Endpunkt `503`. Die
+> Antwort trägt `Last-Modified` und `X-Snapshot-Age` (Alter in Sekunden), so ist
+> erkennbar, wie aktuell das Bild ist.
+>
+> Frames bei ausgeschaltetem Sensor (schwarz/dunkel) sind sehr klein (etwa 5 KB),
+> echte Live-Bilder deutlich größer. `EVO_SNAP_MIN_BYTES` verwirft alles darunter,
+> sodass nie ein Sensor-aus-Bild gespeichert wird. Liefert die Live-Ansicht ein
+> echtes Bild, der Snapshot aber `503`, den Wert senken; `0` schaltet den Filter ab.
+>
+> Auf schwacher Hardware (Raspberry Pi, NAS) senkt `EVO_SNAP_KEYONLY=1` die
+> CPU-Last deutlich. ffmpeg dekodiert dann nur Keyframes, das Standbild wird
+> entsprechend seltener aktualisiert.
 
 > Läuft HA im Docker-Container auf demselben Rechner wie der Server, erreicht der
 > HA-Core-Container die wg/LAN-IP des Hosts oft nicht. Dann den Server zusätzlich
@@ -148,17 +191,19 @@ Das Gerät kann jeweils nur **einen** Client bedienen: solange HA den RTSP-Strea
 offen hält, ist das Gerät belegt und **der Klingelruf im Haus geht nicht**. Damit
 der Stream nur beim aktiven Ansehen läuft:
 
-- Im Dashboard eine **Bild-Entität**-Karte (Picture Entity/Glance) mit
+* Im Dashboard eine **Bild-Entität**-Karte (Picture Entity/Glance) mit
   `camera_view: auto` nutzen (Default), **nicht** `live`. So zeigt die Karte das
   Standbild (`/api/snapshot.jpg`, weckt nicht) und streamt erst beim Anklicken.
-- Prüfen, dass im Leerlauf nichts streamt:
-  `curl -sk "https://<server-ip>:8443/api/status?token=<TOKEN>"` →
-  `rtsp_clients` muss `0` sein, wenn niemand zusieht.
+* Prüfen, dass im Leerlauf nichts streamt:
+  `curl -sk "https://<server-ip>:8443/api/status?token=<TOKEN>"` liefert
+  `rtsp_clients: 0`, wenn niemand zusieht.
 
-Zusätzlich trennt der Server eine RTSP-Verbindung, die `EVO_RTSP_IDLE` Sekunden
-(Default 20) kein Video liefert, zwangsweise — tote/pausierte Verbindungen können
-das Gerät so nicht blockieren. Nach dem letzten Client wird der Sensor nach
-`EVO_GRACE` Sekunden (Default 8) freigegeben.
+Zusätzlich trennt der Server eine RTSP-Verbindung zwangsweise, wenn
+`EVO_RTSP_IDLE` Sekunden lang keine Daten beim Client ankommen. Das gilt für eine
+schweigende Kamera ebenso wie für einen Client, der nichts mehr abnimmt (Tablet im
+Standby, WLAN weg). Tote oder pausierte Verbindungen können das Gerät so nicht
+blockieren. Nach dem letzten Client wird der Sensor nach `EVO_GRACE` Sekunden
+freigegeben, ohne das Ende der laufenden Wake-Session abzuwarten.
 
 ```yaml
 # Dashboard-Karte: zeigt Standbild, live nur bei Klick
@@ -194,25 +239,39 @@ url: "https://<server-ip>:8443/?token=<TOKEN>"
 aspect_ratio: 60%
 ```
 
+### Gegensprechen
+
+Die Intercom-Seite meldet "live" erst, wenn die Station bereit ist; vorher
+aufgenommenes Audio wird verworfen statt verzögert nachgeschoben. Eine Session
+endet beim Loslassen der Taste, wenn die Seite in den Hintergrund geht, nach
+15 s ohne Audiodaten oder spätestens nach `EVO_TALK_MAX` Sekunden. So bleibt das
+Gerät auch bei einem hängenden Browser nicht dauerhaft belegt.
+
 ### Klingel-Erkennung
 
-Im Leerlauf hält der Server dafür eine schlanke Steuer-Session (Login + Config,
+Im Leerlauf hält der Server dafür eine schlanke Steuer-Session (Login und Config,
 **kein** Realplay, weckt den Sensor nicht, blockiert den Klingelruf nicht). Sieht
 gerade jemand die Kamera an, wertet stattdessen die ohnehin laufende Wake-Session
-das Event aus, so belegt immer nur **eine** Session das Gerät (sonst weckt der
+das Event aus. So belegt immer nur **eine** Session das Gerät (sonst weckt der
 Sensor nicht), und das Klingeln wird trotzdem erkannt (wie die Hersteller-App).
+Die Steuer-Session wird geschlossen, bevor eine Wake-Session, ein Türbefehl oder
+eine Gegensprech-Session das Gerät öffnet.
 Beim Klingeln sendet das Gerät ein Event (`0505`), das der Server auswertet.
 Abschalten mit `EVO_RING=0`.
 
 Ein Klingeln löst am Gerät mehrere `0505` aus (z.B. `type=7` und kurz darauf
 `type=18`). Der Server lauscht auf alle, fasst sie aber per `EVO_RING_DEDUP`
-(Default 8 s) zu **einer** Meldung zusammen — ein echtes zweites Klingeln später
+(Default 8 s) zu **einer** Meldung zusammen. Ein echtes zweites Klingeln später
 zählt wieder.
 
 **Push per Webhook.** In HA eine Automatisierung mit Trigger
 "Webhook" anlegen (ID z.B. `evo_ring`), dann am Server setzen:
 `EVO_RING_WEBHOOK=http://<ha-erreichbar>:8123/api/webhook/evo_ring`. Bei jedem
 Klingeln kommt ein POST `{"event":"ring","id":...,"type":...,"ts":...}`.
+
+Ist HA kurz nicht erreichbar oder antwortet mit einem Serverfehler (`5xx`),
+versucht der Server es nach 2 s und nach weiteren 5 s erneut. Bei `4xx` (falsche
+Webhook-ID, WAF-Block) gibt es keinen weiteren Versuch.
 
 Verlangt die HA-Instanz **mTLS Client-Auth** (z.B. hinter Cloudflare, sonst
 WAF-Block), Client-Zertifikat mitgeben:
@@ -242,18 +301,23 @@ automation:
           message: Es klingelt an der Tür.
 ```
 
+## Logs
+
+`logs/evo_server.log` und `logs/evo_waker.log` werden ab `EVO_LOG_MAX_KB`
+rotiert (`.1`, `.2`, …), aufbewahrt werden `EVO_LOG_KEEP` alte Dateien.
 
 ## Dateien
 
 ```
 src/evo_server.py       Server (Wake, RTSP-Proxy, HTTPS-API, Talk, Klingel-Event)
-src/evo_waker.py        UMSP-Primitive (Login, Wake, Realplay)
+src/evo_waker.py        UMSP-Primitive (Login, Wake, Realplay, Frame-Parser, Log)
 web/intercom.html       Gegensprech-Seite
 docs/PROTOCOL.md        Protokoll-Notizen (Reverse Engineering)
 start_evo.*             Starter (Windows/Linux)
 evo.env.example         Vorlage für die lokale Konfiguration
 secrets/                cert.pem, key.pem, evo_token.txt (lokal, nicht im Repo)
 logs/                   Logdateien (lokal, nicht im Repo)
+cache/                  letztes Standbild (lokal, nicht im Repo)
 ```
 
 Protokolldetails in [docs/PROTOCOL.md](docs/PROTOCOL.md).

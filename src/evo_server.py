@@ -1,4 +1,6 @@
-import os, ssl, time, json, socket, struct, base64, hashlib, secrets, threading, subprocess, re, urllib.request
+import os, ssl, time, json, hmac, select, socket, struct, base64, hashlib, secrets, threading, subprocess, urllib.request, urllib.error
+from contextlib import contextmanager
+from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import ThreadingTCPServer, BaseRequestHandler
 from urllib.parse import parse_qs, urlparse
@@ -10,6 +12,7 @@ ROOT = os.path.dirname(HERE)
 WEB  = os.path.join(ROOT, "web")
 SECRETS = os.path.join(ROOT, "secrets")
 LOGS    = os.path.join(ROOT, "logs")
+CACHE   = os.path.join(ROOT, "cache")
 os.makedirs(SECRETS, exist_ok=True)
 os.makedirs(LOGS, exist_ok=True)
 
@@ -22,10 +25,11 @@ BINDS       = [b.strip() for b in os.environ.get("EVO_BIND", "0.0.0.0").split(",
 HTTPS_PORT  = int(os.environ.get("EVO_HTTPS_PORT", "8443"))
 RTSP_PORT   = int(os.environ.get("EVO_RTSP_PORT", "8554"))
 DOOR_FIELD  = int(os.environ.get("EVO_DOOR_FIELD", "1"))
-DOOR_SETTLE = float(os.environ.get("EVO_DOOR_WAKE_SETTLE", "1.2"))  # s Warten nach Wecken, bevor Relais schaltet
+DOOR_SETTLE = float(os.environ.get("EVO_DOOR_WAKE_SETTLE", "1.2"))
 SESSION_SEC = int(os.environ.get("EVO_SESSION_SEC", "18"))
 GRACE       = int(os.environ.get("EVO_GRACE", "8"))
-RTSP_IDLE   = int(os.environ.get("EVO_RTSP_IDLE", "20"))  # Stream-Leerlauf -> Zwangstrennung
+RTSP_IDLE   = int(os.environ.get("EVO_RTSP_IDLE", "20"))
+TALK_MAX    = int(os.environ.get("EVO_TALK_MAX", "300"))
 RING_ENABLE = os.environ.get("EVO_RING", "1") != "0"
 RING_DEDUP  = float(os.environ.get("EVO_RING_DEDUP", "8"))
 RING_WEBHOOK = os.environ.get("EVO_RING_WEBHOOK", "").strip()
@@ -34,38 +38,49 @@ RING_WH_KEY  = os.environ.get("EVO_RING_WEBHOOK_KEY", "").strip()
 RING_WH_CA   = os.environ.get("EVO_RING_WEBHOOK_CA", "").strip()
 RING_WH_INSECURE = os.environ.get("EVO_RING_WEBHOOK_INSECURE", "0") != "0"
 FFMPEG      = os.environ.get("EVO_FFMPEG", "ffmpeg")
-SNAP_FPS    = os.environ.get("EVO_SNAP_FPS", "1")   # Frames/s des passiven Mitschnitts
-SNAP_MIN    = int(os.environ.get("EVO_SNAP_MIN_BYTES", "8000"))  # Frames kleiner = Sensor aus/dunkel -> verwerfen
+SNAP_FPS    = os.environ.get("EVO_SNAP_FPS", "1")
+SNAP_MIN    = int(os.environ.get("EVO_SNAP_MIN_BYTES", "8000"))
+SNAP_KEYONLY = os.environ.get("EVO_SNAP_KEYONLY", "0") != "0"
+SNAP_PERSIST = os.environ.get("EVO_SNAP_PERSIST", "1") != "0"
 CERT        = os.environ.get("EVO_CERT", os.path.join(SECRETS, "cert.pem"))
 KEY         = os.environ.get("EVO_KEY",  os.path.join(SECRETS, "key.pem"))
 TOKEN_FILE  = os.path.join(SECRETS, "evo_token.txt")
 LOGFILE     = os.path.join(LOGS, "evo_server.log")
+SNAP_FILE   = os.path.join(CACHE, "snapshot.jpg")
 
+SNAP_SAVE_SEC     = 60
+WAKE_MAX          = 3600
+BODY_MAX          = 65536
+WS_MAX            = 65536
+TALK_IDLE         = 15
+TLS_HANDSHAKE_SEC = 10
+WEBHOOK_DELAYS    = (0, 2, 5)
 
-def log(msg):
-    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
-    print(line, flush=True)
-    try:
-        with open(LOGFILE, "a", encoding="utf-8") as f: f.write(line + "\n")
-    except Exception: pass
+log = uw.RotatingLog(LOGFILE)
 
 
 def load_token():
     t = os.environ.get("EVO_TOKEN", "").strip()
     if t: return t
     if os.path.exists(TOKEN_FILE):
-        t = open(TOKEN_FILE).read().strip()
+        with open(TOKEN_FILE) as f:
+            t = f.read().strip()
         if t: return t
     t = secrets.token_urlsafe(24)
-    open(TOKEN_FILE, "w").write(t + "\n")
+    with open(TOKEN_FILE, "w") as f:
+        f.write(t + "\n")
     log("API-Token erzeugt -> " + TOKEN_FILE)
     return t
 
 TOKEN = load_token()
+TOKEN_B = TOKEN.encode()
 
 _ICP = os.path.join(WEB, "intercom.html")
-INTERCOM_HTML = open(_ICP, encoding="utf-8").read() if os.path.exists(_ICP) else \
-    "<!doctype html><title>EVO</title><p>intercom.html fehlt."
+if os.path.exists(_ICP):
+    with open(_ICP, encoding="utf-8") as _f:
+        INTERCOM_HTML = _f.read()
+else:
+    INTERCOM_HTML = "<!doctype html><title>EVO</title><p>intercom.html fehlt."
 
 
 def ensure_cert():
@@ -79,20 +94,6 @@ def ensure_cert():
     except Exception as e:
         log("openssl fehlgeschlagen (%s); cert.pem/key.pem bereitstellen oder EVO_CERT/EVO_KEY setzen" % e)
         return False
-
-
-def _login():
-    c = socket.create_connection((HOST, PORT), timeout=6)
-    c.sendall(uw.CONSULT)
-    r = uw.recv_frame(c)
-    m = re.search(rb'LTE[A-Za-z0-9+/]+=*', r or b'')
-    if not m: raise IOError("kein Token in Consult-Antwort")
-    h = uw.md5h(m.group().decode() + ":" + uw.sofia(PIN))
-    lg = bytearray(uw.LOGIN_TPL); lg[52:84] = h.encode()
-    c.sendall(bytes(lg))
-    lr = uw.recv_frame(c)
-    if not lr or lr[52:84] != h.encode(): raise IOError("Login abgelehnt (falsche PIN?)")
-    return c, uw.extract_sid(lr)
 
 
 def _frame(cmd, body):
@@ -117,6 +118,14 @@ def build_audio(pcma):
     return _frame(b"\x02\x0e", AUDIO_HDR + pcma)
 
 
+def _hard_close(s):
+    if s is None: return
+    try: s.shutdown(socket.SHUT_RDWR)
+    except Exception: pass
+    try: s.close()
+    except Exception: pass
+
+
 def _door_send(c, field, note=""):
     c.sendall(build_door(field))
     c.settimeout(3)
@@ -126,29 +135,33 @@ def _door_send(c, field, note=""):
     return ack is not None
 
 
+DOOR_LOCK = threading.Lock()
+
+
 def open_door(field=DOOR_FIELD):
-    if WAKE.session_active():
-        try:
-            c, _ = _login()
-        except Exception as e:
-            log("Tuer-Fehler: %s" % e); return False
-        try:
-            return _door_send(c, field)
-        finally:
-            try: c.close()
-            except Exception: pass
-    try:
-        s = uw.open_session()
-    except Exception as e:
-        log("Tuer-Fehler (Wecken): %s" % e); return False
-    try:
-        if DOOR_SETTLE > 0: time.sleep(DOOR_SETTLE)
-        return _door_send(s["c1"], field, " (kurz geweckt)")
-    finally:
-        uw._close(s)
-
-
-_snap = {"jpg": None, "ts": 0.0}
+    with DOOR_LOCK:
+        if WAKE.active():
+            c = None
+            try:
+                c = uw.connect()
+                uw.login(c)
+                return _door_send(c, field)
+            except Exception as e:
+                log("Tuer-Fehler: %s" % e); return False
+            finally:
+                _hard_close(c)
+        with RING.paused():
+            try:
+                s = uw.open_session()
+            except Exception as e:
+                log("Tuer-Fehler (Wecken): %s" % e); return False
+            try:
+                if DOOR_SETTLE > 0: time.sleep(DOOR_SETTLE)
+                return _door_send(s["c1"], field, " (kurz geweckt)")
+            except Exception as e:
+                log("Tuer-Fehler: %s" % e); return False
+            finally:
+                uw._close(s)
 
 
 def _split_jpegs(buf):
@@ -163,77 +176,142 @@ def _split_jpegs(buf):
     return frames, (buf[start:] if start >= 0 else b"")
 
 
+def _stop_proc(p):
+    try: p.terminate()
+    except Exception: pass
+    try:
+        p.wait(timeout=3)
+    except Exception:
+        try:
+            p.kill(); p.wait(timeout=3)
+        except Exception: pass
+    try: p.stdout.close()
+    except Exception: pass
+
+
 class Snapshotter:
     def __init__(self):
         self.lock = threading.Lock()
+        self.gen = 0
+        self.active = False
         self.proc = None
-        self.running = False
+        self.latest = (None, 0.0)
+        self.saved_ts = 0.0
+
+    def load(self):
+        if not SNAP_PERSIST: return
+        try:
+            with open(SNAP_FILE, "rb") as f:
+                data = f.read()
+            if data[:2] == b"\xff\xd8":
+                ts = os.path.getmtime(SNAP_FILE)
+                self.latest = (data, ts)
+                self.saved_ts = ts
+        except OSError:
+            pass
 
     def start(self):
         with self.lock:
-            if self.running:
+            if self.active:
                 return
-            self.running = True
-        threading.Thread(target=self._run, daemon=True).start()
+            self.active = True
+            self.gen += 1
+            gen = self.gen
+        threading.Thread(target=self._run, args=(gen,), daemon=True).start()
 
     def stop(self):
         with self.lock:
-            self.running = False
-            p = self.proc
-            self.proc = None
+            self.active = False
+            self.gen += 1
+            p, self.proc = self.proc, None
         if p:
             try: p.terminate()
             except Exception: pass
 
-    def _run(self):
+    def _current(self, gen):
+        return self.active and self.gen == gen
+
+    def _run(self, gen):
+        delay = 2
+        while self._current(gen):
+            t0 = time.time()
+            if not self._capture(gen) or not self._current(gen):
+                break
+            delay = 2 if time.time() - t0 > 30 else min(delay * 2, 30)
+            log("Snapshotter: ffmpeg beendet, neuer Versuch in %ds" % delay)
+            time.sleep(delay)
+
+    def _capture(self, gen):
         src = "rtsp://%s:%s@%s:554/mode=real&idc=1&ids=1" % (USER, PIN, HOST)
         cmd = [FFMPEG, "-nostdin", "-loglevel", "error",
-               "-rtsp_transport", "tcp", "-fflags", "nobuffer", "-flags", "low_delay",
-               "-i", src, "-an", "-vf", "fps=%s" % SNAP_FPS, "-q:v", "4",
-               "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
+               "-rtsp_transport", "tcp", "-fflags", "nobuffer", "-flags", "low_delay"]
+        if SNAP_KEYONLY:
+            cmd += ["-skip_frame", "nokey"]
+        cmd += ["-i", src, "-an", "-vf", "fps=%s" % SNAP_FPS, "-q:v", "4",
+                "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
         try:
             p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         except Exception as e:
             log("Snapshotter-Start fehlgeschlagen: %s" % e)
-            with self.lock: self.running = False
-            return
-        with self.lock: self.proc = p
+            return False
+        with self.lock:
+            current = self._current(gen)
+            if current:
+                self.proc = p
+        if not current:
+            _stop_proc(p)
+            return True
         buf = b""
         try:
-            while self.running:
-                chunk = p.stdout.read(4096)
+            while self._current(gen):
+                chunk = p.stdout.read1(65536)
                 if not chunk:
                     break
                 buf += chunk
                 frames, buf = _split_jpegs(buf)
                 for fr in frames:
-                    if SNAP_MIN and len(fr) < SNAP_MIN:    # Sensor aus/dunkel -> nicht speichern
+                    if SNAP_MIN and len(fr) < SNAP_MIN:
                         continue
-                    _snap["jpg"] = fr
-                    _snap["ts"] = time.time()
-                if len(buf) > 2_000_000:            # Schutz gegen unbegrenztes Wachsen
+                    self.latest = (fr, time.time())
+                if len(buf) > 2_000_000:
                     buf = buf[-500_000:]
+                self._save(False)
         except Exception:
             pass
         finally:
-            try: p.terminate()
-            except Exception: pass
             with self.lock:
                 if self.proc is p:
                     self.proc = None
-                self.running = False
+            _stop_proc(p)
+            self._save(True)
+        return True
+
+    def _save(self, force):
+        if not SNAP_PERSIST: return
+        img, ts = self.latest
+        if not img or ts <= self.saved_ts: return
+        if not force and ts - self.saved_ts < SNAP_SAVE_SEC: return
+        tmp = SNAP_FILE + ".tmp"
+        try:
+            os.makedirs(CACHE, exist_ok=True)
+            with open(tmp, "wb") as f:
+                f.write(img)
+            os.replace(tmp, SNAP_FILE)
+            os.utime(SNAP_FILE, (ts, ts))
+            self.saved_ts = ts
+        except OSError as e:
+            log("Standbild speichern fehlgeschlagen: %s" % e)
 
 
 SNAPPER = Snapshotter()
 
 
-def get_snapshot():
-    return _snap["jpg"]
-
-
 class Wake:
     def __init__(self):
         self.lock = threading.Lock()
+        self.kick = threading.Event()
+        self.idle = threading.Event()
+        self.idle.set()
         self.rtsp_clients = 0
         self.talk_sessions = 0
         self.wake_until = 0.0
@@ -241,54 +319,58 @@ class Wake:
         self.woke = False
         self.sessions = 0
 
-    def demanded(self):
+    def active(self):
         if MODE == "always": return True
         with self.lock:
+            now = time.time()
             if self.rtsp_clients > 0 or self.talk_sessions > 0:
-                self.last_demand = time.time(); return True
-            if time.time() < self.wake_until: return True
-            return (time.time() - self.last_demand) < GRACE
+                self.last_demand = now; return True
+            if now < self.wake_until: return True
+            return (now - self.last_demand) < GRACE
 
     def wake_for(self, seconds):
         with self.lock: self.wake_until = max(self.wake_until, time.time() + seconds)
+        self.kick.set()
 
     def client_inc(self):
         with self.lock:
             self.rtsp_clients += 1; self.last_demand = time.time()
             first = self.rtsp_clients == 1
-        if first: SNAPPER.start()          # Stream aktiv -> passiven Mitschnitt starten
+        self.kick.set()
+        if first: SNAPPER.start()
     def client_dec(self):
         with self.lock:
             self.rtsp_clients = max(0, self.rtsp_clients - 1); self.last_demand = time.time()
             last = self.rtsp_clients == 0
-        if last: SNAPPER.stop()            # kein Stream mehr -> Mitschnitt stoppen
+        if last: SNAPPER.stop()
     def talk_inc(self):
         with self.lock: self.talk_sessions += 1; self.last_demand = time.time()
+        self.kick.set()
     def talk_dec(self):
         with self.lock: self.talk_sessions = max(0, self.talk_sessions - 1); self.last_demand = time.time()
-
-    def session_active(self):
-        if MODE == "always": return True
-        with self.lock:
-            if self.rtsp_clients > 0 or self.talk_sessions > 0: return True
-            if time.time() < self.wake_until: return True
-            return (time.time() - self.last_demand) < GRACE
 
     def loop(self):
         log("Wake-Manager laeuft (mode=%s, session=%ds)" % (MODE, SESSION_SEC))
         backoff = 3
         while True:
+            self.kick.clear()
             try:
-                if self.demanded():
-                    uw.STATE["woke"] = False
-                    uw.one_session(time.time() + SESSION_SEC, on_event=RING.feed_frame)
+                if self.active():
+                    self.idle.clear()
+                    try:
+                        RING.yield_device()
+                        s = uw.open_session()
+                        if not self.woke:
+                            log("Sensor geweckt (%s)" % MODE); self.woke = True
+                        uw.run_session(s, time.time() + SESSION_SEC,
+                                       on_event=RING.feed_frame, keep_going=self.active)
+                    finally:
+                        self.idle.set()
                     self.sessions += 1; backoff = 3
-                    if not self.woke:
-                        log("Sensor geweckt (%s)" % MODE); self.woke = True
                 else:
                     if self.woke:
                         log("Leerlauf -> Sensor freigegeben (App frei)"); self.woke = False
-                    time.sleep(1)
+                    self.kick.wait(1)
             except Exception as ex:
                 self.woke = False
                 log("Wake-Fehler: %s (neuer Versuch in %ds)" % (ex, backoff))
@@ -305,6 +387,10 @@ class RingListener:
         self.last_type = 0
         self.count = 0
         self.subs = []
+        self.sock = None
+        self.pause = 0
+        self.idle = threading.Event()
+        self.idle.set()
 
     def status(self):
         with self.lock:
@@ -359,10 +445,8 @@ class RingListener:
             threading.Thread(target=self._webhook, args=(payload,), daemon=True).start()
 
     def _webhook(self, payload):
+        ctx = None
         try:
-            req = urllib.request.Request(RING_WEBHOOK, data=payload.encode(),
-                                         headers={"Content-Type": "application/json"}, method="POST")
-            ctx = None
             if RING_WEBHOOK.lower().startswith("https"):
                 ctx = ssl.create_default_context()
                 if RING_WH_CA:
@@ -372,86 +456,118 @@ class RingListener:
                     ctx.verify_mode = ssl.CERT_NONE
                 if RING_WH_CERT:
                     ctx.load_cert_chain(RING_WH_CERT, RING_WH_KEY or None)
-            urllib.request.urlopen(req, timeout=6, context=ctx)
         except Exception as e:
             log("Ring-Webhook-Fehler: %s" % e)
-
-    def _open(self):
-        c = socket.create_connection((HOST, PORT), timeout=6)
-        c.sendall(uw.CONSULT)
-        r = uw.recv_frame(c)
-        if not r:
-            raise IOError("keine Consult-Antwort")
-        m = re.search(rb'LTE[A-Za-z0-9+/]+=*', r)
-        if not m:
-            raise IOError("kein Token")
-        h = uw.md5h(m.group().decode() + ":" + uw.sofia(PIN))
-        login = bytearray(uw.LOGIN_TPL); login[52:84] = h.encode()
-        c.sendall(bytes(login))
-        lr = uw.recv_frame(c)
-        if not lr or lr[52:84] != h.encode():
-            raise IOError("Login abgelehnt")
-        uw.send_wake_seq(c, uw.extract_sid(lr))
-        return c
+            return
+        tries = len(WEBHOOK_DELAYS)
+        for n, delay in enumerate(WEBHOOK_DELAYS, 1):
+            if delay:
+                time.sleep(delay)
+            req = urllib.request.Request(RING_WEBHOOK, data=payload.encode(),
+                                         headers={"Content-Type": "application/json"}, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=6, context=ctx) as r:
+                    r.read()
+                if n > 1:
+                    log("Ring-Webhook zugestellt (Versuch %d/%d)" % (n, tries))
+                return
+            except urllib.error.HTTPError as e:
+                e.close()
+                if e.code < 500:
+                    log("Ring-Webhook-Fehler: %s" % e)
+                    return
+                log("Ring-Webhook-Fehler: %s (Versuch %d/%d)" % (e, n, tries))
+            except Exception as e:
+                log("Ring-Webhook-Fehler: %s (Versuch %d/%d)" % (e, n, tries))
 
     def feed_frame(self, fr):
         if len(fr) >= 10 and fr[8:10] == b"\x05\x05":
             body = fr[10:]
             self._fire(self._rid(body), self._rtype(body))
 
+    def _may_run(self):
+        return self.pause == 0 and WAKE.idle.is_set() and not WAKE.active()
+
+    def yield_device(self, timeout=3.0):
+        with self.lock:
+            c = self.sock
+        if c is not None:
+            try: c.shutdown(socket.SHUT_RDWR)
+            except Exception: pass
+        if not self.idle.wait(timeout):
+            log("Ring-Listener gibt Geraet nicht rechtzeitig frei")
+
+    @contextmanager
+    def paused(self):
+        with self.lock:
+            self.pause += 1
+        try:
+            self.yield_device()
+            yield
+        finally:
+            with self.lock:
+                self.pause -= 1
+
+    def _listen(self, c):
+        fb = uw.FrameBuffer()
+        last_ka = 0.0
+        last_rx = time.time()
+        while self._may_run():
+            ready, _, _ = select.select((c,), (), (), 0.5)
+            if ready:
+                try:
+                    data = c.recv(65536)
+                except socket.timeout:
+                    data = None
+                if data == b"":
+                    return
+                if data:
+                    last_rx = time.time()
+                    for fr in fb.feed(data):
+                        self.feed_frame(fr)
+            now = time.time()
+            if now - last_rx > 15:
+                return
+            if now - last_ka >= 4:
+                last_ka = now
+                try:
+                    c.sendall(uw.KEEPALIVE)
+                except Exception:
+                    return
+
     def loop(self):
         if not PIN:
             log("Ring-Listener aus (kein EVO_PIN)")
             return
         log("Ring-Listener laeuft (Port %d, ohne Realplay)" % PORT)
-        magic = b"\xee\xee\xff\xff"
         backoff = 2
         while True:
-            while WAKE.session_active():
-                time.sleep(0.5)
+            if not self._may_run():
+                time.sleep(0.25)
+                continue
+            self.idle.clear()
             c = None
             try:
-                c = self._open()
+                if not self._may_run():
+                    continue
+                c = uw.connect()
+                with self.lock:
+                    self.sock = c
+                if not self._may_run():
+                    continue
+                uw.send_wake_seq(c, uw.login(c))
                 backoff = 2
-                c.settimeout(0.5)
-                buf = b""; last_ka = 0.0; last_rx = time.time()
-                while not WAKE.session_active():
-                    try:
-                        data = c.recv(65535)
-                        if data == b"":
-                            break
-                        buf += data; last_rx = time.time()
-                    except socket.timeout:
-                        pass
-                    while len(buf) >= 8:
-                        if buf[:4] != magic:
-                            i = buf.find(magic)
-                            buf = buf[i:] if i >= 0 else b""
-                            if len(buf) < 8:
-                                break
-                        tl = struct.unpack("<I", buf[4:8])[0]
-                        if tl < 10 or tl > 4_000_000:
-                            buf = buf[1:]; continue
-                        if len(buf) < tl:
-                            break
-                        fr = buf[:tl]; buf = buf[tl:]
-                        self.feed_frame(fr)
-                    now = time.time()
-                    if now - last_rx > 15:
-                        break
-                    if now - last_ka >= 4:
-                        last_ka = now
-                        try:
-                            c.sendall(uw.KEEPALIVE)
-                        except Exception:
-                            break
+                c.settimeout(2)
+                self._listen(c)
             except Exception as e:
-                log("Ring-Listener: %s (neu in %ds)" % (e, backoff))
-                backoff = min(backoff * 2, 20)
+                if self._may_run():
+                    backoff = min(backoff * 2, 20)
+                    log("Ring-Listener: %s (neu in %ds)" % (e, backoff))
             finally:
-                if c:
-                    try: c.close()
-                    except Exception: pass
+                with self.lock:
+                    self.sock = None
+                _hard_close(c)
+                self.idle.set()
             time.sleep(backoff if backoff > 2 else 1)
 
 
@@ -468,28 +584,34 @@ class RTSPHandler(BaseRequestHandler):
         cli = self.request
         cam = None
         done = threading.Event()
+        flow = [time.time()]
+        note = ""
         try:
             cam = socket.create_connection((HOST, 554), timeout=6)
-            cam.settimeout(RTSP_IDLE)          # Kamera schweigt RTSP_IDLE s -> Stream tot -> trennen
-            threading.Thread(target=self._pump, args=(cli, cam, done), daemon=True).start()
-            threading.Thread(target=self._pump, args=(cam, cli, done), daemon=True).start()
-            done.wait()                        # erste Richtung endet (EOF/Leerlauf) -> abbauen
+            cam.settimeout(RTSP_IDLE if RTSP_IDLE > 0 else None)
+            threading.Thread(target=self._pump, args=(cli, cam, done, None), daemon=True).start()
+            threading.Thread(target=self._pump, args=(cam, cli, done, flow), daemon=True).start()
+            while not done.wait(1):
+                if RTSP_IDLE > 0 and time.time() - flow[0] > RTSP_IDLE:
+                    note = ", kein Datenfluss"
+                    break
         except Exception:
             pass
         finally:
-            for s in (cam, cli):
-                try: s.close()
-                except Exception: pass
+            _hard_close(cam)
+            _hard_close(cli)
             WAKE.client_dec()
-            log("RTSP-Client getrennt: %s (%.0fs)" % (peer, time.time() - t0))
+            log("RTSP-Client getrennt: %s (%.0fs%s)" % (peer, time.time() - t0, note))
 
     @staticmethod
-    def _pump(src, dst, done):
+    def _pump(src, dst, done, flow):
         try:
             while True:
-                d = src.recv(65535)
+                d = src.recv(65536)
                 if not d: break
                 dst.sendall(d)
+                if flow is not None:
+                    flow[0] = time.time()
         except Exception:
             pass
         finally:
@@ -504,15 +626,29 @@ class TalkSession:
     def __init__(self):
         self.ctrl = self.media = self.talk = self.sid = None
         self.alive = False
+        self.counted = False
+        self.readable = []
+        self.bufs = {}
 
     def start(self):
-        s = uw.open_session()
-        self.ctrl, self.media, self.sid = s["c1"], s["c2"], s["sid"]
-        self.talk = socket.create_connection((HOST, PORT), timeout=6)
-        self.talk.sendall(build_talk_start(self.sid))
-        self.talk.settimeout(0.05); self.media.settimeout(0.05); self.ctrl.settimeout(0.05)
-        self.alive = True
-        WAKE.talk_inc()
+        with RING.paused():
+            s = uw.open_session()
+            talk = None
+            try:
+                talk = uw.connect()
+                talk.sendall(build_talk_start(s["sid"]))
+            except Exception:
+                uw._close(s)
+                _hard_close(talk)
+                raise
+            self.ctrl, self.media, self.sid, self.talk = s["c1"], s["c2"], s["sid"], talk
+            for c in (self.talk, self.media, self.ctrl):
+                c.settimeout(2)
+            self.bufs = {self.media: uw.FrameBuffer(), self.ctrl: uw.FrameBuffer()}
+            self.readable = [self.media, self.ctrl, self.talk]
+            self.alive = True
+            WAKE.talk_inc()
+            self.counted = True
 
     def send_audio(self, pcma):
         if not self.alive: return
@@ -522,20 +658,34 @@ class TalkSession:
         except Exception:
             self.alive = False
 
-    def read_downlink(self):
-        out = bytearray()
-        for sock in (self.media, self.ctrl):
-            try:
-                f = uw.recv_frame(sock)
-                while f:
-                    if f[8:10] == b"\x02\x0e" and len(f) > 32:
-                        out += f[32:]
-                    f = uw.recv_frame(sock)
-            except Exception:
-                pass
+    def read_downlink(self, timeout):
+        if not self.readable:
+            time.sleep(timeout)
+            return b""
         try:
-            while self.talk.recv(65535): pass
-        except Exception: pass
+            ready, _, _ = select.select(self.readable, (), (), timeout)
+        except (OSError, ValueError):
+            self.alive = False
+            return b""
+        out = bytearray()
+        for sock in ready:
+            try:
+                d = sock.recv(uw.RECV_SIZE)
+            except socket.timeout:
+                continue
+            except OSError:
+                d = b""
+            if not d:
+                self.readable.remove(sock)
+                continue
+            fb = self.bufs.get(sock)
+            if fb is None:
+                continue
+            for f in fb.feed(d):
+                if f[8:10] == b"\x02\x0e" and len(f) > 32:
+                    out += f[32:]
+        if ready:
+            time.sleep(0.01)
         return bytes(out)
 
     def keepalive(self):
@@ -546,9 +696,10 @@ class TalkSession:
     def stop(self):
         self.alive = False
         for s in (self.talk, self.media, self.ctrl):
-            try: s.close()
-            except Exception: pass
-        WAKE.talk_dec()
+            _hard_close(s)
+        if self.counted:
+            self.counted = False
+            WAKE.talk_dec()
 
 
 WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -556,48 +707,94 @@ WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 def ws_accept(key):
     return base64.b64encode(hashlib.sha1((key + WS_MAGIC).encode()).digest()).decode()
 
-def _recvn(sock, n):
-    buf = b""
-    while len(buf) < n:
-        try: c = sock.recv(n - len(buf))
-        except Exception: return None
-        if not c: return None
-        buf += c
-    return buf
-
-def ws_recv(sock):
-    hdr = _recvn(sock, 2)
-    if not hdr: return None, None
-    masked, ln = hdr[1] & 0x80, hdr[1] & 0x7f
-    if ln == 126: ln = struct.unpack(">H", _recvn(sock, 2))[0]
-    elif ln == 127: ln = struct.unpack(">Q", _recvn(sock, 8))[0]
-    mask = _recvn(sock, 4) if masked else b"\x00\x00\x00\x00"
-    data = _recvn(sock, ln) if ln else b""
-    if data is None: return None, None
-    if masked:
-        data = bytes(data[i] ^ mask[i % 4] for i in range(len(data)))
-    return hdr[0] & 0x0f, data
-
-def ws_send(sock, data, opcode=0x2):
-    hdr = bytearray([0x80 | opcode])
+def _unmask(data, mask):
     n = len(data)
-    if n < 126: hdr.append(n)
-    elif n < 65536: hdr.append(126); hdr += struct.pack(">H", n)
-    else: hdr.append(127); hdr += struct.pack(">Q", n)
-    try: sock.sendall(bytes(hdr) + data)
-    except Exception: pass
+    if not n: return b""
+    m = (mask * (n // 4 + 1))[:n]
+    return (int.from_bytes(data, "little") ^ int.from_bytes(m, "little")).to_bytes(n, "little")
+
+
+class WebSocket:
+    def __init__(self, sock):
+        self.sock = sock
+        self.lock = threading.Lock()
+
+    def _recvn(self, n):
+        buf = b""
+        while len(buf) < n:
+            try: c = self.sock.recv(n - len(buf))
+            except Exception: return None
+            if not c: return None
+            buf += c
+        return buf
+
+    def recv(self):
+        hdr = self._recvn(2)
+        if not hdr: return None, None
+        masked, ln = hdr[1] & 0x80, hdr[1] & 0x7f
+        if ln == 126:
+            ext = self._recvn(2)
+            if not ext: return None, None
+            ln = struct.unpack(">H", ext)[0]
+        elif ln == 127:
+            ext = self._recvn(8)
+            if not ext: return None, None
+            ln = struct.unpack(">Q", ext)[0]
+        if ln > WS_MAX:
+            self.close(1009)
+            return None, None
+        mask = None
+        if masked:
+            mask = self._recvn(4)
+            if not mask: return None, None
+        data = self._recvn(ln) if ln else b""
+        if data is None: return None, None
+        if mask: data = _unmask(data, mask)
+        return hdr[0] & 0x0f, data
+
+    def send(self, data, opcode=0x2):
+        n = len(data)
+        hdr = bytearray([0x80 | opcode])
+        if n < 126: hdr.append(n)
+        elif n < 65536: hdr.append(126); hdr += struct.pack(">H", n)
+        else: hdr.append(127); hdr += struct.pack(">Q", n)
+        with self.lock:
+            try:
+                self.sock.sendall(bytes(hdr) + data)
+                return True
+            except Exception:
+                return False
+
+    def close(self, code=1000):
+        return self.send(struct.pack(">H", code), 0x8)
+
+
+def _talk_downlink(ts, ws, stop):
+    last_ka = 0.0
+    last_tx = 0.0
+    pending = bytearray()
+    while not stop.is_set() and ts.alive:
+        pending += ts.read_downlink(0.06)
+        now = time.time()
+        if pending and (len(pending) >= 480 or now - last_tx >= 0.06):
+            ws.send(bytes(pending)); pending.clear(); last_tx = now
+        if now - last_ka >= 5:
+            last_ka = now; ts.keepalive()
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "EvoServer/1.0"
     protocol_version = "HTTP/1.1"
+    timeout = 60
 
     def _tok_ok(self):
         q = parse_qs(urlparse(self.path).query)
+        auth = self.headers.get("Authorization", "")
         tok = (q.get("token", [None])[0]
                or self.headers.get("X-Auth-Token")
-               or (self.headers.get("Authorization", "").replace("Bearer ", "") or None))
-        return tok == TOKEN
+               or (auth[7:] if auth.startswith("Bearer ") else auth)
+               or None)
+        return tok is not None and hmac.compare_digest(tok.encode("utf-8", "replace"), TOKEN_B)
 
     def _json(self, code, obj):
         b = json.dumps(obj).encode()
@@ -614,6 +811,22 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(b)))
         self.end_headers(); self.wfile.write(b)
 
+    def _body(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if n <= 0:
+            return {}
+        if n > BODY_MAX:
+            return None
+        raw = self.rfile.read(n)
+        try:
+            obj = json.loads(raw or b"{}")
+        except ValueError:
+            return {}
+        return obj if isinstance(obj, dict) else {}
+
     def log_message(self, *a): pass
 
     def do_GET(self):
@@ -628,6 +841,8 @@ class Handler(BaseHTTPRequestHandler):
                       "rtsp_clients": WAKE.rtsp_clients,
                       "talk_sessions": WAKE.talk_sessions,
                       "sessions": WAKE.sessions}
+            img, ts = SNAPPER.latest
+            st["snapshot_age"] = int(max(0, time.time() - ts)) if img else None
             st.update(RING.status())
             return self._json(200, st)
         if path == "/api/events":
@@ -654,12 +869,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path in ("/api/snapshot.jpg", "/api/snapshot"):
             if not self._tok_ok(): return self._json(401, {"error": "unauthorized"})
-            img = get_snapshot()
+            img, ts = SNAPPER.latest
             if not img: return self._json(503, {"error": "kein Standbild (kein aktiver Stream)"})
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")
             self.send_header("Content-Length", str(len(img)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Last-Modified", formatdate(ts, usegmt=True))
+            self.send_header("X-Snapshot-Age", str(int(max(0, time.time() - ts))))
             self.end_headers(); self.wfile.write(img)
             return
         if path == "/ws/talk":
@@ -668,30 +885,35 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?")[0]
+        body = self._body()
+        if body is None:
+            self.close_connection = True
+            return self._json(413, {"error": "body too large"})
         if not self._tok_ok(): return self._json(401, {"error": "unauthorized"})
         if path == "/api/door/open":
             field = DOOR_FIELD
             try:
-                ln = int(self.headers.get("Content-Length", 0))
-                if ln:
-                    body = json.loads(self.rfile.read(ln) or b"{}")
-                    if "field" in body: field = int(body["field"])
-                    elif body.get("door") == 1: field = 0
-                    elif body.get("door") == 2: field = 1
-            except Exception: pass
+                if "field" in body: field = int(body["field"])
+                elif body.get("door") == 1: field = 0
+                elif body.get("door") == 2: field = 1
+            except (TypeError, ValueError):
+                field = DOOR_FIELD
+            if not 0 <= field <= 0xFFFF:
+                return self._json(400, {"ok": False, "error": "field ungueltig", "field": field})
             ok = open_door(field)
             return self._json(200 if ok else 502, {"ok": ok, "field": field})
         if path == "/api/wake":
-            secs = 60
             try:
-                ln = int(self.headers.get("Content-Length", 0))
-                if ln: secs = int(json.loads(self.rfile.read(ln)).get("seconds", 60))
-            except Exception: pass
+                secs = int(body.get("seconds", 60))
+            except (TypeError, ValueError):
+                secs = 60
+            secs = max(0, min(secs, WAKE_MAX))
             WAKE.wake_for(secs)
             return self._json(200, {"ok": True, "wake_seconds": secs})
         return self._json(404, {"error": "not found"})
 
     def _ws_talk(self):
+        self.close_connection = True
         if not self._tok_ok(): return self._text(401, "401")
         key = self.headers.get("Sec-WebSocket-Key")
         if not key or self.headers.get("Upgrade", "").lower() != "websocket":
@@ -701,36 +923,50 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "Upgrade")
         self.send_header("Sec-WebSocket-Accept", ws_accept(key))
         self.end_headers()
-        sock = self.connection
+        ws = WebSocket(self.connection)
         ts = TalkSession()
         try:
             ts.start(); log("Talk-Session gestartet")
         except Exception as e:
             log("Talk-Start fehlgeschlagen: %s" % e)
-            ws_send(sock, b"", 0x8); return
+            ws.close(1011); return
         stop = threading.Event()
-        def downlink():
-            last_ka = 0
-            while not stop.is_set() and ts.alive:
-                a = ts.read_downlink()
-                if a: ws_send(sock, a, 0x2)
-                now = time.time()
-                if now - last_ka >= 5: last_ka = now; ts.keepalive()
-                time.sleep(0.02)
-        threading.Thread(target=downlink, daemon=True).start()
+        note = ""
         try:
-            while True:
-                op, data = ws_recv(sock)
-                if op is None or op == 0x8: break
+            self.connection.settimeout(TALK_IDLE)
+            ws.send(b"ready", 0x1)
+            threading.Thread(target=_talk_downlink, args=(ts, ws, stop), daemon=True).start()
+            t0 = time.time()
+            while ts.alive:
+                op, data = ws.recv()
+                if op is None: break
+                if op == 0x8:
+                    ws.close(1000); break
                 if op == 0x2 and data: ts.send_audio(data)
-                elif op == 0x9: ws_send(sock, data, 0xA)
+                elif op == 0x9: ws.send(data, 0xA)
+                if TALK_MAX > 0 and time.time() - t0 >= TALK_MAX:
+                    note = " (Maximaldauer erreicht)"
+                    ws.close(1000); break
         except Exception: pass
         finally:
-            stop.set(); ts.stop(); log("Talk-Session beendet")
+            stop.set(); ts.stop(); log("Talk-Session beendet" + note)
 
 class HTTPSServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    ssl_ctx = None
+
+    def finish_request(self, request, client_address):
+        request.settimeout(TLS_HANDSHAKE_SEC)
+        try:
+            conn = self.ssl_ctx.wrap_socket(request, server_side=True)
+        except Exception:
+            return
+        try:
+            conn.settimeout(None)
+            self.RequestHandlerClass(conn, client_address, self)
+        finally:
+            self.shutdown_request(conn)
 
 
 def main():
@@ -739,6 +975,7 @@ def main():
     log("Balter EVO Server  Ziel=%s:%d user=%s mode=%s" % (HOST, PORT, USER, MODE))
     log("API-Token in " + (TOKEN_FILE if not os.environ.get("EVO_TOKEN") else "EVO_TOKEN-Env"))
 
+    SNAPPER.load()
     threading.Thread(target=WAKE.loop, daemon=True).start()
     if RING_ENABLE:
         threading.Thread(target=RING.loop, daemon=True).start()
@@ -757,11 +994,11 @@ def main():
 
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(CERT, KEY)
+    HTTPSServer.ssl_ctx = ctx
     started = 0
     for addr in BINDS:
         try:
             httpd = HTTPSServer((addr, HTTPS_PORT), Handler)
-            httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
             threading.Thread(target=httpd.serve_forever, daemon=True).start()
             log("HTTPS-API   %s:%d" % (addr, HTTPS_PORT))
             started += 1
