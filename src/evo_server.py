@@ -25,6 +25,7 @@ RTSP_PORT   = int(os.environ.get("EVO_RTSP_PORT", "8554"))
 DOOR_FIELD  = int(os.environ.get("EVO_DOOR_FIELD", "1"))
 SESSION_SEC = int(os.environ.get("EVO_SESSION_SEC", "18"))
 GRACE       = int(os.environ.get("EVO_GRACE", "8"))
+RTSP_IDLE   = int(os.environ.get("EVO_RTSP_IDLE", "20"))  # Stream-Leerlauf -> Zwangstrennung
 FFMPEG      = os.environ.get("EVO_FFMPEG", "ffmpeg")
 SNAP_FPS    = os.environ.get("EVO_SNAP_FPS", "1")   # Frames/s des passiven Mitschnitts
 CERT        = os.environ.get("EVO_CERT", os.path.join(SECRETS, "cert.pem"))
@@ -302,22 +303,25 @@ WAKE = Wake()
 class RTSPHandler(BaseRequestHandler):
     def handle(self):
         WAKE.client_inc(); WAKE.wake_for(5)
+        cli = self.request
         cam = None
+        done = threading.Event()
         try:
             cam = socket.create_connection((HOST, 554), timeout=6)
-            a = threading.Thread(target=self._pump, args=(self.request, cam), daemon=True)
-            b = threading.Thread(target=self._pump, args=(cam, self.request), daemon=True)
-            a.start(); b.start(); a.join(); b.join()
+            cam.settimeout(RTSP_IDLE)          # Kamera schweigt RTSP_IDLE s -> Stream tot -> trennen
+            threading.Thread(target=self._pump, args=(cli, cam, done), daemon=True).start()
+            threading.Thread(target=self._pump, args=(cam, cli, done), daemon=True).start()
+            done.wait()                        # erste Richtung endet (EOF/Leerlauf) -> abbauen
         except Exception:
             pass
         finally:
-            try:
-                if cam: cam.close()
-            except Exception: pass
+            for s in (cam, cli):
+                try: s.close()
+                except Exception: pass
             WAKE.client_dec()
 
     @staticmethod
-    def _pump(src, dst):
+    def _pump(src, dst, done):
         try:
             while True:
                 d = src.recv(65535)
@@ -326,9 +330,7 @@ class RTSPHandler(BaseRequestHandler):
         except Exception:
             pass
         finally:
-            for s in (src, dst):
-                try: s.shutdown(socket.SHUT_RDWR)
-                except Exception: pass
+            done.set()
 
 class RTSPServer(ThreadingTCPServer):
     allow_reuse_address = True

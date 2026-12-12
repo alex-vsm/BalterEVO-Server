@@ -134,6 +134,31 @@ SSL prüfen:        aus
 > HA-URLs die Gateway-IP verwenden. Gateway ermitteln:
 > `docker exec <ha-container> ip route | grep default` (z.B. `172.18.0.1`).
 
+### Gerät nur bei aktivem Ansehen wach halten
+
+Das Gerät kann jeweils nur **einen** Client bedienen: solange HA den RTSP-Stream
+offen hält, ist das Gerät belegt und **der Klingelruf im Haus geht nicht**. Damit
+der Stream nur beim aktiven Ansehen läuft:
+
+- Im Dashboard eine **Bild-Entität**-Karte (Picture Entity/Glance) mit
+  `camera_view: auto` nutzen (Default), **nicht** `live`. So zeigt die Karte das
+  Standbild (`/api/snapshot.jpg`, weckt nicht) und streamt erst beim Anklicken.
+- Prüfen, dass im Leerlauf nichts streamt:
+  `curl -sk "https://<server-ip>:8443/api/status?token=<TOKEN>"` →
+  `rtsp_clients` muss `0` sein, wenn niemand zusieht.
+
+Zusätzlich trennt der Server eine RTSP-Verbindung, die `EVO_RTSP_IDLE` Sekunden
+(Default 20) kein Video liefert, zwangsweise — tote/pausierte Verbindungen können
+das Gerät so nicht blockieren. Nach dem letzten Client wird der Sensor nach
+`EVO_GRACE` Sekunden (Default 8) freigegeben.
+
+```yaml
+# Dashboard-Karte: zeigt Standbild, live nur bei Klick
+type: picture-entity
+entity: camera.tuerstation
+camera_view: auto
+```
+
 ```yaml
 rest_command:
   evo_door:
