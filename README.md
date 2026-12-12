@@ -42,8 +42,9 @@ EVO_PIN=1234
 ```
 
 Der Server liest `evo.env` beim Start selbst ein, auch ohne Startskript (z.B.
-als Dienst). Bereits gesetzte Umgebungsvariablen haben Vorrang. Kommentare
-hinter einem Wert (`EVO_GRACE=8   # Nachlauf`) sind erlaubt.
+als Dienst mit `PYTHONPATH=src python3 -m evo`). Bereits gesetzte
+Umgebungsvariablen haben Vorrang. Kommentare hinter einem Wert
+(`EVO_GRACE=8   # Nachlauf`) sind erlaubt.
 
 ### Konfiguration
 
@@ -411,8 +412,13 @@ rotiert (`.1`, `.2`, …), aufbewahrt werden `EVO_LOG_KEEP` alte Dateien.
 ## Dateien
 
 ```
-src/evo_server.py       Server (Wake, RTSP-Proxy, HTTPS-API, Talk, Klingel-Event)
-src/evo_waker.py        UMSP-Primitive (Login, Wake, Realplay, Frame-Parser, Log)
+src/evo/app.py          Start und Verdrahtung aller Komponenten
+src/evo/config.py       evo.env einlesen, Einstellungen
+src/evo/device/         UMSP-Protokoll: Frames, Pakete, Login, Session, Tür, Talk
+src/evo/services/       Wake-Manager, Klingel-Listener, Webhook, Standbild
+src/evo/server/         RTSP-Proxy, HTTPS-API, WebSocket-Talk, Medien-HTTP, TLS, Token
+src/evo/audio/          eingebauter Gong
+src/evo/waker.py        Standalone-Dauerwecken (python -m evo.waker)
 web/intercom.html       Gegensprech-Seite
 docs/PROTOCOL.md        Protokoll-Notizen (Reverse Engineering)
 start_evo.*             Starter (Windows/Linux)

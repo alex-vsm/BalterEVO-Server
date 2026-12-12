@@ -11,5 +11,6 @@ if errorlevel 2 (set "EVO_MODE=always") else (set "EVO_MODE=ondemand")
 echo.
 echo   Modus %EVO_MODE%  -  Strg+C zum Stoppen
 echo.
-py -3 src\evo_server.py
+set "PYTHONPATH=%~dp0src"
+py -3 -m evo
 pause

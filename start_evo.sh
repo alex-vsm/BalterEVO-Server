@@ -14,4 +14,5 @@ if ! command -v openssl >/dev/null 2>&1 && [ ! -f "${EVO_CERT:-secrets/cert.pem}
 fi
 
 echo "Balter EVO server - mode: $EVO_MODE (Ctrl+C to stop)"
-exec "$PY" src/evo_server.py
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+exec "$PY" -m evo
