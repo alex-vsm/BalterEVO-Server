@@ -199,6 +199,19 @@ ein Event (`0505`), das der Server auswertet. Abschalten mit `EVO_RING=0`.
 `EVO_RING_WEBHOOK=http://<ha-erreichbar>:8123/api/webhook/evo_ring`. Bei jedem
 Klingeln kommt ein POST `{"event":"ring","id":...,"type":...,"ts":...}`.
 
+Verlangt die HA-Instanz **mTLS Client-Auth** (z.B. hinter Cloudflare, sonst
+WAF-Block), Client-Zertifikat mitgeben:
+
+```ini
+EVO_RING_WEBHOOK=https://ha.example.com/api/webhook/evo_ring
+EVO_RING_WEBHOOK_CERT=/opt/balter-evo/secrets/client.pem
+EVO_RING_WEBHOOK_KEY=/opt/balter-evo/secrets/client.key
+# EVO_RING_WEBHOOK_CA=/pfad/ca.pem        # falls eigene CA
+# EVO_RING_WEBHOOK_INSECURE=1             # Server-Zertifikat nicht pruefen
+```
+
+Steckt der Key im Zertifikat, `EVO_RING_WEBHOOK_KEY` leer lassen.
+
 ```yaml
 automation:
   - alias: Tuerklingel

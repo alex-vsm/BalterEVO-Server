@@ -28,6 +28,10 @@ GRACE       = int(os.environ.get("EVO_GRACE", "8"))
 RTSP_IDLE   = int(os.environ.get("EVO_RTSP_IDLE", "20"))  # Stream-Leerlauf -> Zwangstrennung
 RING_ENABLE = os.environ.get("EVO_RING", "1") != "0"
 RING_WEBHOOK = os.environ.get("EVO_RING_WEBHOOK", "").strip()
+RING_WH_CERT = os.environ.get("EVO_RING_WEBHOOK_CERT", "").strip()
+RING_WH_KEY  = os.environ.get("EVO_RING_WEBHOOK_KEY", "").strip()
+RING_WH_CA   = os.environ.get("EVO_RING_WEBHOOK_CA", "").strip()
+RING_WH_INSECURE = os.environ.get("EVO_RING_WEBHOOK_INSECURE", "0") != "0"
 FFMPEG      = os.environ.get("EVO_FFMPEG", "ffmpeg")
 SNAP_FPS    = os.environ.get("EVO_SNAP_FPS", "1")   # Frames/s des passiven Mitschnitts
 CERT        = os.environ.get("EVO_CERT", os.path.join(SECRETS, "cert.pem"))
@@ -371,7 +375,16 @@ class RingListener:
         try:
             req = urllib.request.Request(RING_WEBHOOK, data=payload.encode(),
                                          headers={"Content-Type": "application/json"}, method="POST")
-            ctx = ssl._create_unverified_context() if RING_WEBHOOK.lower().startswith("https") else None
+            ctx = None
+            if RING_WEBHOOK.lower().startswith("https"):
+                ctx = ssl.create_default_context()
+                if RING_WH_CA:
+                    ctx.load_verify_locations(RING_WH_CA)
+                if RING_WH_INSECURE:
+                    ctx.check_hostname = False
+                    ctx.verify_mode = ssl.CERT_NONE
+                if RING_WH_CERT:
+                    ctx.load_cert_chain(RING_WH_CERT, RING_WH_KEY or None)
             urllib.request.urlopen(req, timeout=6, context=ctx)
         except Exception as e:
             log("Ring-Webhook-Fehler: %s" % e)
