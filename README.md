@@ -40,8 +40,9 @@ EVO_PIN=1234
 ```
 
 Weitere Variablen: `EVO_MODE` (`ondemand`/`always`), `EVO_BIND` (Lausch-IP,
-Default `0.0.0.0`; `127.0.0.1` = nur lokal), `EVO_TOKEN`, `EVO_HTTPS_PORT`,
-`EVO_RTSP_PORT`, `EVO_DOOR_FIELD` (1 = Türöffner 2).
+Default `0.0.0.0`; `127.0.0.1` = nur lokal; mehrere per Komma, z.B.
+`192.168.178.203,172.18.0.1`), `EVO_TOKEN`, `EVO_HTTPS_PORT`, `EVO_RTSP_PORT`,
+`EVO_DOOR_FIELD` (1 = Türöffner 2).
 
 ## Starten
 
@@ -124,7 +125,11 @@ SSL prüfen:        aus
 > Bild wird gecacht und beim Start vorgewärmt, damit der Abruf sofort antwortet
 > (`EVO_SNAP_TTL`, Default 15 s) sonst läuft HA in sein 10-s-Limit.
 
-Türöffner als Button:
+> Läuft HA im Docker-Container auf demselben Rechner wie der Server, erreicht der
+> HA-Core-Container die wg/LAN-IP des Hosts oft nicht. Dann den Server zusätzlich
+> auf die Docker-Gateway-IP binden (`EVO_BIND=<lan-ip>,<docker-gw>`) und in den
+> HA-URLs die Gateway-IP verwenden. Gateway ermitteln:
+> `docker exec <ha-container> ip route | grep default` (z.B. `172.18.0.1`).
 
 ```yaml
 rest_command:
