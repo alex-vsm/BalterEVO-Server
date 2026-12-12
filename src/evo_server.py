@@ -19,7 +19,6 @@ USER        = uw.USER
 PIN         = uw.PIN
 MODE        = os.environ.get("EVO_MODE", "ondemand").lower()
 BINDS       = [b.strip() for b in os.environ.get("EVO_BIND", "0.0.0.0").split(",") if b.strip()] or ["0.0.0.0"]
-SNAP_HOST   = next((b for b in BINDS if b not in ("0.0.0.0", "::")), "127.0.0.1")
 HTTPS_PORT  = int(os.environ.get("EVO_HTTPS_PORT", "8443"))
 RTSP_PORT   = int(os.environ.get("EVO_RTSP_PORT", "8554"))
 DOOR_FIELD  = int(os.environ.get("EVO_DOOR_FIELD", "1"))
@@ -129,22 +128,6 @@ def open_door(field=DOOR_FIELD):
         except Exception: pass
 
 
-def _grab_jpeg(timeout=20):
-    src = "rtsp://%s:%s@%s:%d/mode=real&idc=1&ids=1" % (USER, PIN, SNAP_HOST, RTSP_PORT)
-    WAKE.wake_for(timeout)
-    cmd = [FFMPEG, "-nostdin", "-loglevel", "error",
-           "-rtsp_transport", "tcp", "-fflags", "nobuffer", "-flags", "low_delay",
-           "-i", src, "-an", "-frames:v", "1", "-q:v", "4", "-f", "image2", "-"]
-    try:
-        p = subprocess.run(cmd, capture_output=True, timeout=timeout + 4)
-        if p.returncode == 0 and p.stdout[:2] == b"\xff\xd8":
-            return p.stdout
-        log("Snapshot ohne Bild (ffmpeg rc=%s)" % p.returncode)
-    except Exception as e:
-        log("Snapshot fehlgeschlagen: %s" % e)
-    return None
-
-
 _snap = {"jpg": None, "ts": 0.0}
 
 
@@ -221,30 +204,9 @@ class Snapshotter:
 
 SNAPPER = Snapshotter()
 
-_boot_lock = threading.Lock()
-
-
-def _bootstrap_once():
-    if not _boot_lock.acquire(blocking=False):
-        return
-    def run():
-        try:
-            img = _grab_jpeg()
-            if img:
-                _snap["jpg"] = img
-                _snap["ts"] = time.time()
-        finally:
-            _boot_lock.release()
-    threading.Thread(target=run, daemon=True).start()
-
 
 def get_snapshot():
-    img = _snap["jpg"]
-    if img:
-        return img
-    if not SNAPPER.running:
-        _bootstrap_once()
-    return None
+    return _snap["jpg"]
 
 
 class Wake:
@@ -666,7 +628,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/api/snapshot.jpg", "/api/snapshot"):
             if not self._tok_ok(): return self._json(401, {"error": "unauthorized"})
             img = get_snapshot()
-            if not img: return self._json(503, {"error": "snapshot failed (ffmpeg?)"})
+            if not img: return self._json(503, {"error": "kein Standbild (kein aktiver Stream)"})
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")
             self.send_header("Content-Length", str(len(img)))

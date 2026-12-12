@@ -122,12 +122,12 @@ SSL prüfen:        aus
 
 > Die Standbild-URL ist wichtig: ohne sie scheitert die Vorschau des HA-Dialogs
 > am Keyframe-Timeout ("Zeitüberschreitung"). Der Endpunkt antwortet immer sofort
-> und weckt das Gerät im Normalbetrieb nicht: das Standbild wird **passiv**
-> mitgeschnitten, solange ohnehin ein RTSP-Client streamt (Gerät dann wach), und
-> das zuletzt gesehene Bild bleibt gespeichert. So bleibt der Klingelruf frei.
-> Nur beim allerersten Abruf (noch nie ein Bild) wird einmalig im Hintergrund
-> eines geholt. Braucht `ffmpeg` auf dem Server (`EVO_FFMPEG`, Default `ffmpeg`;
-> `EVO_SNAP_FPS` = Mitschnitt-Rate, Default 1).
+> und weckt das Gerät **nie** selbst: das Standbild wird **passiv** mitgeschnitten,
+> solange ohnehin ein RTSP-Client streamt (Gerät dann wach), und das zuletzt
+> gesehene Bild bleibt gespeichert. Gab es noch keine Stream-Session, liefert der
+> Endpunkt `503` (statt eigenständig zu wecken). So bleibt der Klingelruf frei und
+> der Sensor schläft, bis wirklich jemand zuschaut. Braucht `ffmpeg` auf dem Server
+> (`EVO_FFMPEG`, Default `ffmpeg`; `EVO_SNAP_FPS` = Mitschnitt-Rate, Default 1).
 
 > Läuft HA im Docker-Container auf demselben Rechner wie der Server, erreicht der
 > HA-Core-Container die wg/LAN-IP des Hosts oft nicht. Dann den Server zusätzlich
