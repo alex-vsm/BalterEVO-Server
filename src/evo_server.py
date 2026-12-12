@@ -283,10 +283,6 @@ class Wake:
     def talk_dec(self):
         with self.lock: self.talk_sessions = max(0, self.talk_sessions - 1); self.last_demand = time.time()
 
-    def busy(self):
-        with self.lock:
-            return self.rtsp_clients > 0 or self.talk_sessions > 0 or time.time() < self.wake_until
-
     def loop(self):
         log("Wake-Manager laeuft (mode=%s, session=%ds)" % (MODE, SESSION_SEC))
         backoff = 3
@@ -415,15 +411,13 @@ class RingListener:
         magic = b"\xee\xee\xff\xff"
         backoff = 2
         while True:
-            while WAKE.busy():
-                time.sleep(1)
             c = None
             try:
                 c = self._open()
                 backoff = 2
                 c.settimeout(0.5)
                 buf = b""; last_ka = 0.0; last_rx = time.time()
-                while not WAKE.busy():
+                while True:
                     try:
                         data = c.recv(65535)
                         if data == b"":
