@@ -102,19 +102,43 @@ def _drain(s):
             if c.recv(65535) == b"": raise IOError("Gegenstelle hat geschlossen")
         except socket.timeout: pass
 
-def one_session(deadline):
+def one_session(deadline, on_event=None):
     s = open_session()
     if not STATE["woke"]:
         log("Sensor geweckt"); STATE["woke"] = True
+    c1, c2 = s["c1"], s["c2"]
+    buf = b""
     try:
         last_ka = 0
         while time.time() < deadline:
-            _drain(s)
+            try:
+                if c2.recv(65535) == b"": raise IOError("Gegenstelle hat geschlossen")
+            except socket.timeout:
+                pass
+            try:
+                d = c1.recv(65535)
+                if d == b"": raise IOError("Gegenstelle hat geschlossen")
+                buf += d
+            except socket.timeout:
+                pass
+            if on_event:
+                while len(buf) >= 8:
+                    if buf[:4] != b"\xee\xee\xff\xff":
+                        i = buf.find(b"\xee\xee\xff\xff")
+                        buf = buf[i:] if i >= 0 else b""
+                        if len(buf) < 8: break
+                    tl = struct.unpack("<I", buf[4:8])[0]
+                    if tl < 10 or tl > 4_000_000:
+                        buf = buf[1:]; continue
+                    if len(buf) < tl: break
+                    on_event(buf[:tl]); buf = buf[tl:]
+            else:
+                buf = b""
             now = time.time()
             if now - last_ka >= 5:
                 last_ka = now
-                s["c1"].sendall(KEEPALIVE); s["c2"].sendall(KEEPALIVE)
-            time.sleep(0.2)
+                c1.sendall(KEEPALIVE); c2.sendall(KEEPALIVE)
+            time.sleep(0.05)
     finally:
         _close(s)
 

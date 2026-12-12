@@ -283,6 +283,13 @@ class Wake:
     def talk_dec(self):
         with self.lock: self.talk_sessions = max(0, self.talk_sessions - 1); self.last_demand = time.time()
 
+    def session_active(self):
+        if MODE == "always": return True
+        with self.lock:
+            if self.rtsp_clients > 0 or self.talk_sessions > 0: return True
+            if time.time() < self.wake_until: return True
+            return (time.time() - self.last_demand) < GRACE
+
     def loop(self):
         log("Wake-Manager laeuft (mode=%s, session=%ds)" % (MODE, SESSION_SEC))
         backoff = 3
@@ -290,7 +297,7 @@ class Wake:
             try:
                 if self.demanded():
                     uw.STATE["woke"] = False
-                    uw.one_session(time.time() + SESSION_SEC)
+                    uw.one_session(time.time() + SESSION_SEC, on_event=RING.feed_frame)
                     self.sessions += 1; backoff = 3
                     if not self.woke:
                         log("Sensor geweckt (%s)" % MODE); self.woke = True
@@ -403,6 +410,11 @@ class RingListener:
         uw.send_wake_seq(c, uw.extract_sid(lr))
         return c
 
+    def feed_frame(self, fr):
+        if len(fr) >= 10 and fr[8:10] == b"\x05\x05":
+            body = fr[10:]
+            self._fire(self._rid(body), self._rtype(body))
+
     def loop(self):
         if not PIN:
             log("Ring-Listener aus (kein EVO_PIN)")
@@ -411,13 +423,15 @@ class RingListener:
         magic = b"\xee\xee\xff\xff"
         backoff = 2
         while True:
+            while WAKE.session_active():
+                time.sleep(0.5)
             c = None
             try:
                 c = self._open()
                 backoff = 2
                 c.settimeout(0.5)
                 buf = b""; last_ka = 0.0; last_rx = time.time()
-                while True:
+                while not WAKE.session_active():
                     try:
                         data = c.recv(65535)
                         if data == b"":
@@ -437,9 +451,7 @@ class RingListener:
                         if len(buf) < tl:
                             break
                         fr = buf[:tl]; buf = buf[tl:]
-                        if fr[8:10] == b"\x05\x05":
-                            body = fr[10:]
-                            self._fire(self._rid(body), self._rtype(body))
+                        self.feed_frame(fr)
                     now = time.time()
                     if now - last_rx > 15:
                         break

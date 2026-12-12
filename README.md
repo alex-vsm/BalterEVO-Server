@@ -189,11 +189,13 @@ aspect_ratio: 60%
 
 ### Klingel-Erkennung
 
-Der Server hält dafür dauerhaft eine schlanke Steuer-Session (Login + Config,
-**kein** Realplay, weckt den Sensor nicht, blockiert den Klingelruf nicht). Sie
-läuft auch während jemand die Kamera ansieht, sodass das Klingeln ebenso erkannt
-wird (wie die Hersteller-App). Beim Klingeln sendet das Gerät ein Event (`0505`),
-das der Server auswertet. Abschalten mit `EVO_RING=0`.
+Im Leerlauf hält der Server dafür eine schlanke Steuer-Session (Login + Config,
+**kein** Realplay, weckt den Sensor nicht, blockiert den Klingelruf nicht). Sieht
+gerade jemand die Kamera an, wertet stattdessen die ohnehin laufende Wake-Session
+das Event aus, so belegt immer nur **eine** Session das Gerät (sonst weckt der
+Sensor nicht), und das Klingeln wird trotzdem erkannt (wie die Hersteller-App).
+Beim Klingeln sendet das Gerät ein Event (`0505`), das der Server auswertet.
+Abschalten mit `EVO_RING=0`.
 
 **Push per Webhook.** In HA eine Automatisierung mit Trigger
 "Webhook" anlegen (ID z.B. `evo_ring`), dann am Server setzen:
