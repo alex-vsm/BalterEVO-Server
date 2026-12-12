@@ -1,4 +1,4 @@
-import os, ssl, time, json, socket, struct, base64, hashlib, secrets, threading, subprocess, re
+import os, ssl, time, json, socket, struct, base64, hashlib, secrets, threading, subprocess, re, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import ThreadingTCPServer, BaseRequestHandler
 from urllib.parse import parse_qs, urlparse
@@ -26,6 +26,8 @@ DOOR_FIELD  = int(os.environ.get("EVO_DOOR_FIELD", "1"))
 SESSION_SEC = int(os.environ.get("EVO_SESSION_SEC", "18"))
 GRACE       = int(os.environ.get("EVO_GRACE", "8"))
 RTSP_IDLE   = int(os.environ.get("EVO_RTSP_IDLE", "20"))  # Stream-Leerlauf -> Zwangstrennung
+RING_ENABLE = os.environ.get("EVO_RING", "1") != "0"
+RING_WEBHOOK = os.environ.get("EVO_RING_WEBHOOK", "").strip()
 FFMPEG      = os.environ.get("EVO_FFMPEG", "ffmpeg")
 SNAP_FPS    = os.environ.get("EVO_SNAP_FPS", "1")   # Frames/s des passiven Mitschnitts
 CERT        = os.environ.get("EVO_CERT", os.path.join(SECRETS, "cert.pem"))
@@ -277,6 +279,10 @@ class Wake:
     def talk_dec(self):
         with self.lock: self.talk_sessions = max(0, self.talk_sessions - 1); self.last_demand = time.time()
 
+    def busy(self):
+        with self.lock:
+            return self.rtsp_clients > 0 or self.talk_sessions > 0 or time.time() < self.wake_until
+
     def loop(self):
         log("Wake-Manager laeuft (mode=%s, session=%ds)" % (MODE, SESSION_SEC))
         backoff = 3
@@ -298,6 +304,155 @@ class Wake:
                 time.sleep(backoff); backoff = min(backoff * 2, 30)
 
 WAKE = Wake()
+
+
+class RingListener:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.last_ts = 0.0
+        self.last_id = ""
+        self.last_type = 0
+        self.count = 0
+        self.subs = []
+
+    def status(self):
+        with self.lock:
+            return {"last_ring": int(self.last_ts) if self.last_ts else 0,
+                    "last_ring_id": self.last_id,
+                    "ring_count": self.count,
+                    "ring_ago": (int(time.time() - self.last_ts) if self.last_ts else None)}
+
+    def subscribe(self):
+        pair = ([], threading.Event())
+        with self.lock:
+            self.subs.append(pair)
+        return pair
+
+    def unsubscribe(self, pair):
+        with self.lock:
+            if pair in self.subs:
+                self.subs.remove(pair)
+
+    @staticmethod
+    def _rid(body):
+        i = body.find(b"AI")
+        if i < 0:
+            return ""
+        out = []
+        for b in body[i:i + 24]:
+            if 48 <= b <= 57 or 65 <= b <= 90:
+                out.append(chr(b))
+            else:
+                break
+        return "".join(out)
+
+    @staticmethod
+    def _rtype(body):
+        try:
+            return struct.unpack_from("<I", body, 58)[0]
+        except Exception:
+            return 0
+
+    def _fire(self, rid, rtype):
+        now = time.time()
+        with self.lock:
+            if rid and rid == self.last_id and now - self.last_ts < 3:
+                return
+            self.last_ts = now; self.last_id = rid; self.last_type = rtype; self.count += 1
+            subs = list(self.subs)
+        log("Klingel-Event (%s type=%d)" % (rid or "?", rtype))
+        payload = json.dumps({"event": "ring", "id": rid, "type": rtype, "ts": int(now)})
+        for q, ev in subs:
+            q.append(payload); ev.set()
+        if RING_WEBHOOK:
+            threading.Thread(target=self._webhook, args=(payload,), daemon=True).start()
+
+    def _webhook(self, payload):
+        try:
+            req = urllib.request.Request(RING_WEBHOOK, data=payload.encode(),
+                                         headers={"Content-Type": "application/json"}, method="POST")
+            ctx = ssl._create_unverified_context() if RING_WEBHOOK.lower().startswith("https") else None
+            urllib.request.urlopen(req, timeout=6, context=ctx)
+        except Exception as e:
+            log("Ring-Webhook-Fehler: %s" % e)
+
+    def _open(self):
+        c = socket.create_connection((HOST, PORT), timeout=6)
+        c.sendall(uw.CONSULT)
+        r = uw.recv_frame(c)
+        if not r:
+            raise IOError("keine Consult-Antwort")
+        m = re.search(rb'LTE[A-Za-z0-9+/]+=*', r)
+        if not m:
+            raise IOError("kein Token")
+        h = uw.md5h(m.group().decode() + ":" + uw.sofia(PIN))
+        login = bytearray(uw.LOGIN_TPL); login[52:84] = h.encode()
+        c.sendall(bytes(login))
+        lr = uw.recv_frame(c)
+        if not lr or lr[52:84] != h.encode():
+            raise IOError("Login abgelehnt")
+        uw.send_wake_seq(c, uw.extract_sid(lr))
+        return c
+
+    def loop(self):
+        if not PIN:
+            log("Ring-Listener aus (kein EVO_PIN)")
+            return
+        log("Ring-Listener laeuft (Port %d, ohne Realplay)" % PORT)
+        magic = b"\xee\xee\xff\xff"
+        backoff = 2
+        while True:
+            while WAKE.busy():
+                time.sleep(1)
+            c = None
+            try:
+                c = self._open()
+                backoff = 2
+                c.settimeout(0.5)
+                buf = b""; last_ka = 0.0; last_rx = time.time()
+                while not WAKE.busy():
+                    try:
+                        data = c.recv(65535)
+                        if data == b"":
+                            break
+                        buf += data; last_rx = time.time()
+                    except socket.timeout:
+                        pass
+                    while len(buf) >= 8:
+                        if buf[:4] != magic:
+                            i = buf.find(magic)
+                            buf = buf[i:] if i >= 0 else b""
+                            if len(buf) < 8:
+                                break
+                        tl = struct.unpack("<I", buf[4:8])[0]
+                        if tl < 10 or tl > 4_000_000:
+                            buf = buf[1:]; continue
+                        if len(buf) < tl:
+                            break
+                        fr = buf[:tl]; buf = buf[tl:]
+                        if fr[8:10] == b"\x05\x05":
+                            body = fr[10:]
+                            self._fire(self._rid(body), self._rtype(body))
+                    now = time.time()
+                    if now - last_rx > 15:
+                        break
+                    if now - last_ka >= 4:
+                        last_ka = now
+                        try:
+                            c.sendall(uw.KEEPALIVE)
+                        except Exception:
+                            break
+            except Exception as e:
+                log("Ring-Listener: %s (neu in %ds)" % (e, backoff))
+                backoff = min(backoff * 2, 20)
+            finally:
+                if c:
+                    try: c.close()
+                    except Exception: pass
+            time.sleep(backoff if backoff > 2 else 1)
+
+
+RING = RingListener()
 
 
 class RTSPHandler(BaseRequestHandler):
@@ -461,10 +616,34 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/status":
             if not self._tok_ok(): return self._json(401, {"error": "unauthorized"})
             with WAKE.lock:
-                return self._json(200, {"mode": MODE, "woke": WAKE.woke,
-                                        "rtsp_clients": WAKE.rtsp_clients,
-                                        "talk_sessions": WAKE.talk_sessions,
-                                        "sessions": WAKE.sessions})
+                st = {"mode": MODE, "woke": WAKE.woke,
+                      "rtsp_clients": WAKE.rtsp_clients,
+                      "talk_sessions": WAKE.talk_sessions,
+                      "sessions": WAKE.sessions}
+            st.update(RING.status())
+            return self._json(200, st)
+        if path == "/api/events":
+            if not self._tok_ok(): return self._json(401, {"error": "unauthorized"})
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            q, ev = RING.subscribe()
+            try:
+                self.wfile.write(b": ok\n\n"); self.wfile.flush()
+                while True:
+                    if ev.wait(15):
+                        ev.clear()
+                        while q:
+                            self.wfile.write(("data: %s\n\n" % q.pop(0)).encode()); self.wfile.flush()
+                    else:
+                        self.wfile.write(b": ping\n\n"); self.wfile.flush()
+            except Exception:
+                pass
+            finally:
+                RING.unsubscribe((q, ev))
+            return
         if path in ("/api/snapshot.jpg", "/api/snapshot"):
             if not self._tok_ok(): return self._json(401, {"error": "unauthorized"})
             img = get_snapshot()
@@ -553,6 +732,8 @@ def main():
     log("API-Token in " + (TOKEN_FILE if not os.environ.get("EVO_TOKEN") else "EVO_TOKEN-Env"))
 
     threading.Thread(target=WAKE.loop, daemon=True).start()
+    if RING_ENABLE:
+        threading.Thread(target=RING.loop, daemon=True).start()
 
     for addr in BINDS:
         try:

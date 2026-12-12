@@ -84,7 +84,8 @@ self-signed, Clients also ohne Zertifikatsprüfung (`curl -k`, `verify_ssl: fals
 | Methode / Pfad | Body | Funktion |
 |---|---|---|
 | `GET /` | - | Intercom-Seite (Tür + Push-to-Talk) |
-| `GET /api/status` | - | Modus, Wake-Status, Zähler |
+| `GET /api/status` | - | Modus, Wake-Status, Zähler, letztes Klingeln |
+| `GET /api/events` | SSE | Event-Stream, sendet `ring` beim Klingeln |
 | `GET /api/snapshot.jpg` | - | JPEG-Standbild (braucht ffmpeg auf dem Server) |
 | `POST /api/door/open` | `{"door":2}` | Türöffner 2 auslösen |
 | `POST /api/wake` | `{"seconds":60}` | Kamera N Sekunden wach halten |
@@ -186,10 +187,38 @@ url: "https://<server-ip>:8443/?token=<TOKEN>"
 aspect_ratio: 60%
 ```
 
+### Klingel-Erkennung
+
+Der Server hält dafür eine schlanke Steuer-Session (Login + Config, **kein**
+Realplay, weckt den Sensor nicht, blockiert den Klingelruf nicht; weicht zudem
+zurück, solange jemand aktiv die Kamera ansieht). Beim Klingeln sendet das Gerät
+ein Event (`0505`), das der Server auswertet. Abschalten mit `EVO_RING=0`.
+
+**Push per Webhook.** In HA eine Automatisierung mit Trigger
+"Webhook" anlegen (ID z.B. `evo_ring`), dann am Server setzen:
+`EVO_RING_WEBHOOK=http://<ha-erreichbar>:8123/api/webhook/evo_ring`. Bei jedem
+Klingeln kommt ein POST `{"event":"ring","id":...,"type":...,"ts":...}`.
+
+```yaml
+automation:
+  - alias: Tuerklingel
+    trigger:
+      - platform: webhook
+        webhook_id: evo_ring
+        allowed_methods: [POST]
+        local_only: true
+    action:
+      - service: notify.mobile_app_handy
+        data:
+          title: Türklingel
+          message: Es klingelt an der Tür.
+```
+
+
 ## Dateien
 
 ```
-src/evo_server.py       Server (Wake, RTSP-Proxy, HTTPS-API, Talk)
+src/evo_server.py       Server (Wake, RTSP-Proxy, HTTPS-API, Talk, Klingel-Event)
 src/evo_waker.py        UMSP-Primitive (Login, Wake, Realplay)
 web/intercom.html       Gegensprech-Seite
 docs/PROTOCOL.md        Protokoll-Notizen (Reverse Engineering)

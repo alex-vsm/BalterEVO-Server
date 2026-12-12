@@ -29,6 +29,7 @@ Beobachtete Kommandos:
 | `010e` | Video-Nutzlast (inline)            |
 | `020e` | Audio-Nutzlast (inline)            |
 | `0104` | Talk starten                       |
+| `0505` | Alarm-/Klingel-Event (Push)        |
 
 ## Login
 
@@ -97,5 +98,26 @@ A-law (8 kHz, 40 ms). Der Header ist konstant (kein Sequence-/Timestamp-Zähler
 beobachtet). Talk endet durch Schließen der TCP-Verbindung.
 
 Downlink-Audio: `020e`-Frames mit 160-Byte-A-law-Blöcken auf der Realplay-Verbindung nur solange das Mikrofon der Station aktiv ist (echter Ruf), sonst trägt die Realplay-Verbindung nur Video.
+
+## Klingel-Event
+
+Beim Klingeln schickt das Gerät unaufgefordert einen `0505`-Frame (Länge 200)
+auf der Steuer-Verbindung. Das Abo dafür hängt an der Login-/Config-Sequenz
+(`2302` + die vier `010a`-Reads), **nicht** an Realplay.
+Eine reine Steuer-Session empfängt die Events, ohne den Sensor zu wecken.
+
+Payload (ab Body-Offset 0):
+
+```
+0   (10)  00…00
+10  (20)  ASCII-Alarm-ID "AI" + JJJJMMTT + HHMMSS + Seq   (z.B. AI202612121144079184)
+30  (16)  00…00
+46  (8)   SystemTime: u16 Jahr, u8 Monat, u8 ?, u8 Tag, u8 Std, u8 Min, u8 Sek
+54  (4)   00 00 00 00
+58  (4)   Typ (uint32 LE), beim Ruf beobachtet: 7
+```
+
+Die Seq-Nummer steigt pro Event; die eingebettete Zeit entspricht der Geräte-RTC.
+
 
 
