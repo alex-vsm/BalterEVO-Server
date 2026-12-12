@@ -1,4 +1,4 @@
-import os, re, ssl, time, json, hmac, select, socket, struct, base64, hashlib, secrets, threading, subprocess, urllib.request, urllib.error
+import os, re, io, ssl, math, time, json, hmac, wave, select, socket, struct, base64, hashlib, secrets, threading, subprocess, urllib.request, urllib.error
 from contextlib import contextmanager
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,6 +13,7 @@ WEB  = os.path.join(ROOT, "web")
 SECRETS = os.path.join(ROOT, "secrets")
 LOGS    = os.path.join(ROOT, "logs")
 CACHE   = os.path.join(ROOT, "cache")
+MEDIA   = os.path.join(ROOT, "media")
 os.makedirs(SECRETS, exist_ok=True)
 os.makedirs(LOGS, exist_ok=True)
 
@@ -24,6 +25,7 @@ MODE        = os.environ.get("EVO_MODE", "ondemand").lower()
 BINDS       = [b.strip() for b in os.environ.get("EVO_BIND", "0.0.0.0").split(",") if b.strip()] or ["0.0.0.0"]
 HTTPS_PORT  = int(os.environ.get("EVO_HTTPS_PORT", "8443"))
 RTSP_PORT   = int(os.environ.get("EVO_RTSP_PORT", "8554"))
+MEDIA_PORT  = int(os.environ.get("EVO_MEDIA_PORT", "0"))
 DOOR_FIELD  = int(os.environ.get("EVO_DOOR_FIELD", "1"))
 DOOR_SETTLE = float(os.environ.get("EVO_DOOR_WAKE_SETTLE", "1.2"))
 SESSION_SEC = int(os.environ.get("EVO_SESSION_SEC", "18"))
@@ -57,6 +59,9 @@ TALK_IDLE         = 15
 TLS_HANDSHAKE_SEC = 10
 WEBHOOK_DELAYS    = (0, 2, 5)
 RTSP_PLAY_RE      = re.compile(rb"(?:^|\n)PLAY [^\r\n]* RTSP/")
+RANGE_RE          = re.compile(r"bytes=(\d*)-(\d*)$")
+MEDIA_TYPES       = {".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg", ".oga": "audio/ogg",
+                     ".opus": "audio/ogg", ".m4a": "audio/mp4", ".aac": "audio/aac", ".flac": "audio/flac"}
 
 log = uw.RotatingLog(LOGFILE)
 
@@ -1104,6 +1109,102 @@ class HTTPSServer(ThreadingHTTPServer):
             self.shutdown_request(conn)
 
 
+_CHIME = []
+
+
+def chime_wav():
+    if _CHIME:
+        return _CHIME[0]
+    rate = 22050
+    n = int(rate * 1.8)
+    mix = [0.0] * n
+    for freq, start in ((659.25, 0.0), (523.25, 0.5)):
+        s0 = int(start * rate)
+        for i in range(s0, n):
+            t = (i - s0) / rate
+            attack = min(1.0, t / 0.005)
+            mix[i] += attack * (math.exp(-2.5 * t) * math.sin(2 * math.pi * freq * t)
+                                + 0.35 * math.exp(-4.0 * t) * math.sin(4 * math.pi * freq * t)
+                                + 0.12 * math.exp(-6.0 * t) * math.sin(6 * math.pi * freq * t))
+    peak = max(abs(v) for v in mix) or 1.0
+    pcm = struct.pack("<%dh" % n, *(int(v / peak * 26000) for v in mix))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+        w.writeframes(pcm)
+    _CHIME.append(buf.getvalue())
+    return _CHIME[0]
+
+
+def media_file(name):
+    if not name or "/" in name or "\\" in name or name.startswith("."):
+        return None, None
+    ctype = MEDIA_TYPES.get(os.path.splitext(name)[1].lower())
+    if not ctype:
+        return None, None
+    path = os.path.join(MEDIA, name)
+    if os.path.isfile(path):
+        try:
+            with open(path, "rb") as f:
+                return f.read(), ctype
+        except OSError:
+            return None, None
+    if name == "gong.wav":
+        return chime_wav(), ctype
+    return None, None
+
+
+class MediaHandler(BaseHTTPRequestHandler):
+    server_version = "EvoServer/1.0"
+    protocol_version = "HTTP/1.1"
+    timeout = 30
+
+    def log_message(self, *a): pass
+
+    def do_GET(self): self._serve(True)
+    def do_HEAD(self): self._serve(False)
+
+    def _serve(self, body):
+        data, ctype = media_file(urlparse(self.path).path.lstrip("/"))
+        if data is None:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        size = len(data)
+        start, end, code = 0, size - 1, 200
+        m = RANGE_RE.match(self.headers.get("Range", "").strip())
+        if m and (m.group(1) or m.group(2)):
+            if m.group(1):
+                start = int(m.group(1))
+                end = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
+            else:
+                start = max(0, size - int(m.group(2)))
+            if start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", "bytes */%d" % size)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            code = 206
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", "public, max-age=3600")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        if code == 206:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        self.end_headers()
+        if body:
+            self.wfile.write(data[start:end + 1])
+
+
+class MediaServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 def main():
     if not PIN:
         log("WARNUNG: EVO_PIN nicht gesetzt - Login/Tuer/Talk schlagen fehl. evo.env anlegen.")
@@ -1122,6 +1223,16 @@ def main():
             log("RTSP-Proxy  %s:%d" % (addr, RTSP_PORT))
         except Exception as e:
             log("RTSP-Proxy %s:%d fehlgeschlagen: %s" % (addr, RTSP_PORT, e))
+
+    if MEDIA_PORT > 0:
+        chime_wav()
+        for addr in BINDS:
+            try:
+                media = MediaServer((addr, MEDIA_PORT), MediaHandler)
+                threading.Thread(target=media.serve_forever, daemon=True).start()
+                log("Medien-HTTP %s:%d (Gong: /gong.wav)" % (addr, MEDIA_PORT))
+            except Exception as e:
+                log("Medien-HTTP %s:%d fehlgeschlagen: %s" % (addr, MEDIA_PORT, e))
 
     if not ensure_cert():
         log("Kein TLS-Zertifikat -> HTTPS-API deaktiviert (RTSP + Wake laufen weiter)")

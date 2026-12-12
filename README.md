@@ -56,6 +56,7 @@ hinter einem Wert (`EVO_GRACE=8   # Nachlauf`) sind erlaubt.
 | `EVO_TOKEN` | | API-Token; leer: wird erzeugt und in `secrets/evo_token.txt` gespeichert |
 | `EVO_HTTPS_PORT` | `8443` | Port der HTTPS-API |
 | `EVO_RTSP_PORT` | `8554` | Port des RTSP-Proxys |
+| `EVO_MEDIA_PORT` | `0` | Port für Klingelton per HTTP (Cast, Nest Hub); `0` = aus |
 | `EVO_DOOR_FIELD` | `1` | Tür-Index, `1` = Türöffner 2, `0` = Türöffner 1 |
 | `EVO_DOOR_WAKE_SETTLE` | `1.2` | Wartezeit in s nach dem Wecken, bevor das Relais schaltet |
 | `EVO_GRACE` | `8` | Nachlauf in s, bis der Sensor nach dem letzten Client freigegeben wird |
@@ -334,6 +335,34 @@ EVO_RING_WEBHOOK_KEY=/opt/balter-evo/secrets/client.key
 
 Steckt der Key im Zertifikat, `EVO_RING_WEBHOOK_KEY` leer lassen.
 
+**Gong auf Nest Hub und Cast-Lautsprechern.** Cast-Geräte laden Audio selbst
+per URL. Self-signed HTTPS, mTLS und interne Hostnamen (Cast nutzt fest Googles
+DNS) scheitern; der Hub zeigt dann nur "Default Media Receiver" und bleibt
+stumm. Mit `EVO_MEDIA_PORT=8099` liefert der Server einen Gong über einfaches
+HTTP ohne Token:
+
+```
+http://<server-ip>:8099/gong.wav
+```
+
+Der Gong ist eingebaut (1,8 s, WAV) und braucht keine TTS-Erzeugung, er startet
+daher schneller als eine Sprachansage. Eigene Klänge (`.mp3`, `.wav`, `.ogg`,
+`.m4a`, `.aac`, `.flac`) in den Ordner `media/` legen, sie stehen dann unter
+`http://<server-ip>:8099/<datei>` bereit; eine eigene `gong.wav` ersetzt den
+eingebauten Gong. Ausgeliefert werden nur Audiodateien direkt aus `media/`.
+Der Port lauscht auf `EVO_BIND`, daher nur an IPs binden, die der Hub erreichen
+soll (LAN oder WireGuard). In der URL immer die IP verwenden, keinen Hostnamen.
+Test: die URL im Heimnetz am Handy öffnen, spielt sie dort, spielt sie auch der
+Hub.
+
+```yaml
+      - service: media_player.play_media
+        target: {entity_id: media_player.nest_hub}
+        data:
+          media_content_id: "http://<server-ip>:8099/gong.wav"
+          media_content_type: audio/wav
+```
+
 ```yaml
 automation:
   - alias: Tuerklingel
@@ -366,6 +395,7 @@ evo.env.example         Vorlage für die lokale Konfiguration
 secrets/                cert.pem, key.pem, evo_token.txt (lokal, nicht im Repo)
 logs/                   Logdateien (lokal, nicht im Repo)
 cache/                  letztes Standbild (lokal, nicht im Repo)
+media/                  optionale eigene Klingeltöne für EVO_MEDIA_PORT
 ```
 
 Protokolldetails in [docs/PROTOCOL.md](docs/PROTOCOL.md).
