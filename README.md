@@ -120,7 +120,9 @@ SSL prüfen:        aus
 
 > Die Standbild-URL ist wichtig: ohne sie scheitert die Vorschau des HA-Dialogs
 > am Keyframe-Timeout ("Zeitüberschreitung"). Der Snapshot-Endpunkt braucht
-> `ffmpeg` auf dem Server (`EVO_FFMPEG` setzt den Pfad, Default `ffmpeg`).
+> `ffmpeg` auf dem Server (`EVO_FFMPEG` setzt den Pfad, Default `ffmpeg`). Das
+> Bild wird gecacht und beim Start vorgewärmt, damit der Abruf sofort antwortet
+> (`EVO_SNAP_TTL`, Default 15 s) sonst läuft HA in sein 10-s-Limit.
 
 Türöffner als Button:
 

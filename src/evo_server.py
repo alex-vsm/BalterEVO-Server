@@ -25,6 +25,7 @@ DOOR_FIELD  = int(os.environ.get("EVO_DOOR_FIELD", "1"))
 SESSION_SEC = int(os.environ.get("EVO_SESSION_SEC", "18"))
 GRACE       = int(os.environ.get("EVO_GRACE", "8"))
 FFMPEG      = os.environ.get("EVO_FFMPEG", "ffmpeg")
+SNAP_TTL    = int(os.environ.get("EVO_SNAP_TTL", "15"))
 CERT        = os.environ.get("EVO_CERT", os.path.join(SECRETS, "cert.pem"))
 KEY         = os.environ.get("EVO_KEY",  os.path.join(SECRETS, "key.pem"))
 TOKEN_FILE  = os.path.join(SECRETS, "evo_token.txt")
@@ -120,12 +121,13 @@ def open_door(field=DOOR_FIELD):
         except Exception: pass
 
 
-def snapshot(timeout=12):
+def _grab_jpeg(timeout=20):
     host = BIND if BIND not in ("0.0.0.0", "::", "") else "127.0.0.1"
     src = "rtsp://%s:%s@%s:%d/mode=real&idc=1&ids=1" % (USER, PIN, host, RTSP_PORT)
     WAKE.wake_for(timeout)
-    cmd = [FFMPEG, "-nostdin", "-loglevel", "error", "-rtsp_transport", "tcp",
-           "-i", src, "-frames:v", "1", "-q:v", "4", "-f", "image2", "-"]
+    cmd = [FFMPEG, "-nostdin", "-loglevel", "error",
+           "-rtsp_transport", "tcp", "-fflags", "nobuffer", "-flags", "low_delay",
+           "-i", src, "-an", "-frames:v", "1", "-q:v", "4", "-f", "image2", "-"]
     try:
         p = subprocess.run(cmd, capture_output=True, timeout=timeout + 4)
         if p.returncode == 0 and p.stdout[:2] == b"\xff\xd8":
@@ -134,6 +136,38 @@ def snapshot(timeout=12):
     except Exception as e:
         log("Snapshot fehlgeschlagen: %s" % e)
     return None
+
+
+_snap = {"jpg": None, "ts": 0.0}
+_snap_lock = threading.Lock()
+
+
+def _refresh_snapshot():
+    if not _snap_lock.acquire(blocking=False):
+        return
+    try:
+        img = _grab_jpeg()
+        if img:
+            _snap["jpg"] = img
+            _snap["ts"] = time.time()
+    finally:
+        _snap_lock.release()
+
+
+def get_snapshot():
+    now = time.time()
+    if _snap["jpg"] and now - _snap["ts"] < SNAP_TTL:
+        return _snap["jpg"]
+    if _snap["jpg"]:
+        threading.Thread(target=_refresh_snapshot, daemon=True).start()
+        return _snap["jpg"]
+    with _snap_lock:                               # kein Cache -> blockierend holen
+        if _snap["jpg"] is None:
+            img = _grab_jpeg()
+            if img:
+                _snap["jpg"] = img
+                _snap["ts"] = time.time()
+    return _snap["jpg"]
 
 
 class Wake:
@@ -355,7 +389,7 @@ class Handler(BaseHTTPRequestHandler):
                                         "sessions": WAKE.sessions})
         if path in ("/api/snapshot.jpg", "/api/snapshot"):
             if not self._tok_ok(): return self._json(401, {"error": "unauthorized"})
-            img = snapshot()
+            img = get_snapshot()
             if not img: return self._json(503, {"error": "snapshot failed (ffmpeg?)"})
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")
@@ -448,6 +482,9 @@ def main():
         log("RTSP-Proxy :%d  rtsp://%s:<PIN>@<host>:%d/mode=real&idc=1&ids=1" % (RTSP_PORT, USER, RTSP_PORT))
     except Exception as e:
         log("RTSP-Proxy fehlgeschlagen: %s" % e)
+
+    # Snapshot-Cache einmalig vorwaermen, damit der erste HA-Abruf sofort liefert
+    threading.Thread(target=_refresh_snapshot, daemon=True).start()
 
     if not ensure_cert():
         log("Kein TLS-Zertifikat -> HTTPS-API deaktiviert (RTSP + Wake laufen weiter)")
