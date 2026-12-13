@@ -41,9 +41,11 @@ Beobachtete Kommandos:
 3. `0501` senden (Template mit dem Hash bei Body-Offset 52..84). Die Antwort
    echot den Hash und trägt die Session-ID.
 
-Session-ID: die zwei LE-Bytes nach dem Marker
-`01 00 00 00 05 00 00 00 03 00` in der Login-Antwort (Fallback: absoluter
-Offset 318).
+Session-ID: die vier Bytes nach dem Marker `01 00 00 00 05 00 00 00` in der
+Login-Antwort (Fallback: absoluter Offset 316). Alle vier Bytes unverändert in
+die Folge-Frames übernehmen. Die ersten zwei wirken konstant, können sich aber
+ändern (beobachtet: `03 00`, nach Offline-Phase der Station `04 00`). Mit falscher
+ID antwortet das Gerät auf `2302` mit Status `06` und der Sensor bleibt aus.
 
 ## Sensor wecken
 
@@ -52,14 +54,14 @@ braucht die volle Control-Sequenz nach dem Login, so wie die App sie schickt:
 
 ```
 Keepalive (0100)
-Config-Abfrage (2302)   Session-ID bei Offset 22
+Config-Abfrage (2302)   Session-ID bei Offset 20
 Config lesen (010a) x4  Subtypen fa07, a007, 0008, f807
 ```
 
 Danach Realplay auf einer zweiten TCP-Verbindung:
 
 ```
-2102   Session-ID bei Offset 22, Kanal 1, Stream 1
+2102   Session-ID bei Offset 20, Kanal 1, Stream 1
 ```
 
 Das Gerät streamt dann `010e`-Video (und während eines Rufs `020e`-Audio)
@@ -90,7 +92,7 @@ Neue TCP-Verbindung zu 5801 öffnen (kein zweiter Login). `0104` mit der
 aktuellen Session-ID senden:
 
 ```
-0104  44 Bytes gesamt; Session-ID bei Offset 22
+0104  44 Bytes gesamt; Session-ID bei Offset 20
 ```
 
 Uplink-Audio: `020e`-Frames, je 352 Bytes = 32-Byte-Header + 320 Bytes G.711

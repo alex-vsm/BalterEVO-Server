@@ -7,8 +7,9 @@ from ..util import hard_close
 from . import auth, packets
 from .frames import RECV_SIZE, FrameBuffer, recv_frame
 
-SID_MARKER = b"\x01\x00\x00\x00\x05\x00\x00\x00\x03\x00"
-SID_FALLBACK = slice(318, 320)
+SID_MARKER = b"\x01\x00\x00\x00\x05\x00\x00\x00"
+SID_SIZE = 4
+SID_FALLBACK = slice(316, 320)
 KEEPALIVE_SEC = 5
 DRAIN_FRAMES = 8
 
@@ -20,8 +21,8 @@ def connect(timeout=6):
 def extract_sid(reply):
     i = reply.find(SID_MARKER)
     start = i + len(SID_MARKER)
-    if i >= 0 and start + 2 <= len(reply):
-        return reply[start:start + 2]
+    if i >= 0 and start + SID_SIZE <= len(reply):
+        return reply[start:start + SID_SIZE]
     return reply[SID_FALLBACK]
 
 

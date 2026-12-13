@@ -21,7 +21,7 @@ WAKE_TAIL = [bytes.fromhex(x) for x in [
     "eeeeffff1d000000010a00000000a0e100000000f80700000100000000"]]
 
 DIGEST_SLICE = slice(52, 84)
-SID_SLICE = slice(22, 24)
+SID_SLICE = slice(20, 24)
 DOOR_TAG = 0x07fe
 AUDIO_HEADER = b"\x00\x00" + b"\x00" * 8 + b"\x02\xf4\x01\x01" + b"\x18\x00\x01\x00" + b"\x00\x00\x00\x00"
 AUDIO_OFFSET = MIN_FRAME + len(AUDIO_HEADER)
@@ -54,7 +54,7 @@ def door(field, pin):
 
 
 def talk_start(sid):
-    return build(CMD_TALK, b"\x00\x00" + b"\x00" * 8 + b"\x03\x00" + sid + b"\x00" * 20)
+    return build(CMD_TALK, b"\x00" * 10 + sid + b"\x00" * 20)
 
 
 def audio(pcma):

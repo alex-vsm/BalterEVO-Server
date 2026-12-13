@@ -63,7 +63,6 @@ def _listen(label, port, factory, suffix=""):
         try:
             server = factory((addr, port))
         except Exception as e:
-            # Beim Booten fehlen LAN-, VPN- oder Docker-Adressen oft noch.
             if getattr(e, "errno", None) == errno.EADDRNOTAVAIL:
                 log("%s %s:%d wartet, Adresse noch nicht vorhanden" % (label, addr, port))
                 _spawn(_serve_later, label, addr, port, factory, suffix)
