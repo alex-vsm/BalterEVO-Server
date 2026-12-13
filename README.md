@@ -96,6 +96,7 @@ systemd:
 ```ini
 [Unit]
 Description=Balter EVO
+Wants=network-online.target
 After=network-online.target
 
 [Service]
@@ -106,6 +107,10 @@ Restart=on-failure
 [Install]
 WantedBy=multi-user.target
 ```
+
+Fehlt eine Adresse aus `EVO_BIND` beim Start noch (LAN, VPN oder Docker-Bridge
+kommen beim Booten oft später hoch), steht im Log `wartet, Adresse noch nicht
+vorhanden`. Der Server versucht es alle 2 s erneut und lauscht, sobald sie da ist.
 
 `ondemand` gibt die Station frei, sobald niemand mehr zuschaut, sodass die
 Hersteller-App zugreifen kann. `always` hält sie dauerhaft wach und blockiert

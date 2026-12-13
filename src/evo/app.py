@@ -1,3 +1,4 @@
+import errno
 import os
 import threading
 import time
@@ -14,6 +15,8 @@ from .server.rtsp import RtspRegistry, RtspServer
 from .services.ring import RingListener
 from .services.snapshots import Snapshotter
 from .services.wake import Wake
+
+BIND_RETRY = 2
 
 
 class Services:
@@ -35,18 +38,42 @@ def _spawn(target, *args):
     threading.Thread(target=target, args=args, daemon=True).start()
 
 
+def _serve(label, addr, port, server, suffix):
+    _spawn(server.serve_forever)
+    log("%-11s %s:%d%s" % (label, addr, port, suffix))
+
+
+def _serve_later(label, addr, port, factory, suffix):
+    while True:
+        time.sleep(BIND_RETRY)
+        try:
+            server = factory((addr, port))
+        except Exception as e:
+            if getattr(e, "errno", None) == errno.EADDRNOTAVAIL:
+                continue
+            log("%s %s:%d fehlgeschlagen: %s" % (label, addr, port, e))
+            return
+        _serve(label, addr, port, server, suffix)
+        return
+
+
 def _listen(label, port, factory, suffix=""):
-    started = 0
+    usable = 0
     for addr in BINDS:
         try:
             server = factory((addr, port))
         except Exception as e:
-            log("%s %s:%d fehlgeschlagen: %s" % (label, addr, port, e))
+            # Beim Booten fehlen LAN-, VPN- oder Docker-Adressen oft noch.
+            if getattr(e, "errno", None) == errno.EADDRNOTAVAIL:
+                log("%s %s:%d wartet, Adresse noch nicht vorhanden" % (label, addr, port))
+                _spawn(_serve_later, label, addr, port, factory, suffix)
+                usable += 1
+            else:
+                log("%s %s:%d fehlgeschlagen: %s" % (label, addr, port, e))
             continue
-        _spawn(server.serve_forever)
-        log("%-11s %s:%d%s" % (label, addr, port, suffix))
-        started += 1
-    return started
+        _serve(label, addr, port, server, suffix)
+        usable += 1
+    return usable
 
 
 def _start_api(services):
